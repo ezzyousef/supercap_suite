@@ -217,8 +217,51 @@ def _build_extended_grid_and_kernels(tau_meas: np.ndarray) -> tuple:
     return tau, within_range, a_re, a_im, d
 
 
+EXTENSION_RIDGE = 30.0   # x lambda: zero-order penalty on the collocation points beyond the data
+
+
+def _drt_lsq(a_re, a_im, d, within, w, lam, rows=("re", "im")):
+    """Non-negative least squares for [R_inf, gamma] with residuals weighted by w (1/|Z| for
+    relative, 'modulus' weighting; ones for plain least squares).
+
+    The regularisation rows are scaled by the geometric-mean weight so lambda keeps the same
+    meaning in either weighting. The collocation points that extend beyond the measured
+    range also get a zero-order (ridge) penalty, EXTENSION_RIDGE x lambda: no data
+    constrain them, and without it measurement noise was fitted there as spurious
+    polarisation resistance (+7 to +90 % of the total R at 0.5-2 % noise). Mass the data
+    really need there (a blocking-electrode tail) still appears, only smoothed."""
+    n, m = a_re.shape
+    scale = float(np.exp(np.mean(np.log(w))))
+    blocks, target = [], []
+    if "re" in rows:
+        b = np.zeros((n, 1 + m))
+        b[:, 0] = w
+        b[:, 1:] = a_re * w[:, None]
+        blocks.append(b)
+    if "im" in rows:
+        b = np.zeros((n, 1 + m))
+        b[:, 1:] = a_im * w[:, None]
+        blocks.append(b)
+    reg = np.zeros((d.shape[0], 1 + m))
+    reg[:, 1:] = np.sqrt(lam) * scale * d
+    blocks.append(reg)
+    outside = np.flatnonzero(~np.asarray(within, dtype=bool))
+    ridge = np.zeros((outside.size, 1 + m))
+    ridge[np.arange(outside.size), 1 + outside] = np.sqrt(EXTENSION_RIDGE * lam) * scale
+    blocks.append(ridge)
+    return np.vstack(blocks)
+
+
+def _drt_weights(zre, zim, weighting):
+    if weighting == "modulus":
+        return 1.0 / np.maximum(np.hypot(zre, zim), np.finfo(float).tiny)
+    if weighting == "unit":
+        return np.ones_like(zre)
+    raise ValueError("weighting must be 'modulus' or 'unit'")
+
+
 def compute_drt(frequency_hz: np.ndarray, z_re_ohm: np.ndarray, z_im_ohm: np.ndarray,
-                 lambda_reg: float = 1e-3) -> "DRTResult":
+                 lambda_reg: float = 1e-3, weighting: str = "modulus") -> "DRTResult":
     """Tikhonov-regularized DRT deconvolution using a piecewise-linear
     (PWL) discretization basis, one basis function per measured
     frequency (collocation points tau_m = 1/(2*pi*f_m)) -- following
@@ -299,14 +342,14 @@ def compute_drt(frequency_hz: np.ndarray, z_re_ohm: np.ndarray, z_im_ohm: np.nda
 
     # Design matrix: column 0 is R_inf (contributes 1 to every real-part
     # row, 0 to imaginary/regularization rows); columns 1..m_total are
-    # the DRT weights gamma_m over the extended grid.
-    n_reg = d.shape[0]
-    design = np.zeros((2 * n + n_reg, 1 + m_total))
-    design[:n, 0] = 1.0
-    design[:n, 1:] = a_re
-    design[n:2 * n, 1:] = a_im
-    design[2 * n:, 1:] = np.sqrt(lambda_reg) * d
-    target = np.concatenate([zre_by_tau, zim_by_tau, np.zeros(n_reg)])
+    # the DRT weights gamma_m over the extended grid. Rows are weighted by
+    # 1/|Z| by default ("modulus"): EIS noise is roughly proportional to |Z|,
+    # and unweighted rows let the large low-frequency |Z| dominate, so
+    # over-smoothed fits missed the high-frequency points by 5-19 % of |Z|.
+    w = _drt_weights(zre_by_tau, zim_by_tau, weighting)
+    design = _drt_lsq(a_re, a_im, d, within_range, w, lambda_reg)
+    target = np.concatenate([zre_by_tau * w, zim_by_tau * w,
+                             np.zeros(design.shape[0] - 2 * n)])
 
     coeffs, _ = nnls(design, target)
     r_inf = coeffs[0]
@@ -340,7 +383,10 @@ def compute_drt(frequency_hz: np.ndarray, z_re_ohm: np.ndarray, z_im_ohm: np.nda
     # "increasing series of peaks" signature for blocking electrodes (Py,
     # Maradesa & Ciucci 2024), not a numerical bug. Flag it explicitly
     # rather than let it pass as an unremarkable-looking rising tail.
-    if gamma.max() > 0 and gamma[-1] > 0.3 * gamma.max():
+    # Judged at the last MEASURED relaxation time: the extended points beyond it are damped
+    # by the extension ridge, so a tail that is still rising shows at the edge of the data.
+    edge = int(np.flatnonzero(within_range)[-1])
+    if gamma.max() > 0 and gamma[edge] > 0.3 * gamma.max():
         result_warnings.append(
             "gamma is still RISING at the largest relaxation times computed (even after "
             "extending the collocation grid past the measured range) -- the low-frequency "
@@ -606,7 +652,8 @@ def analytical_zarc_drt(tau_s: np.ndarray, rct_ohm: float, tau_zarc_s: float, ph
 
 def select_lambda_reim(frequency_hz: np.ndarray, z_re_ohm: np.ndarray, z_im_ohm: np.ndarray,
                        candidates: np.ndarray | None = None,
-                       progress_callback=None) -> tuple[float, np.ndarray, np.ndarray]:
+                       progress_callback=None,
+                       weighting: str = "modulus") -> tuple[float, np.ndarray, np.ndarray]:
     """Choose the DRT regularization strength from the data by real/imaginary
     cross-validation: for each candidate lambda, the DRT is fitted to the REAL part
     alone and used to predict the imaginary part, and fitted to the IMAGINARY part
@@ -628,27 +675,23 @@ def select_lambda_reim(frequency_hz: np.ndarray, z_re_ohm: np.ndarray, z_im_ohm:
     zre = np.asarray(z_re_ohm, dtype=float)[order]
     zim = np.asarray(z_im_ohm, dtype=float)[order]
     tau_meas = 1.0 / (2.0 * np.pi * f[order])
-    _tau, _within, a_re, a_im, d = _build_extended_grid_and_kernels(tau_meas)
+    _tau, within, a_re, a_im, d = _build_extended_grid_and_kernels(tau_meas)
     n, m = a_re.shape
-    n_reg = d.shape[0]
+    w = _drt_weights(zre, zim, weighting)
     scores = []
     for k, lam in enumerate(candidates):
         if progress_callback is not None:
             progress_callback(k, len(candidates), f"lambda {lam:.0e}")
         # fit real part (with R_inf), predict imaginary part
-        design = np.zeros((n + n_reg, 1 + m))
-        design[:n, 0] = 1.0
-        design[:n, 1:] = a_re
-        design[n:, 1:] = np.sqrt(lam) * d
-        coeffs, _ = nnls(design, np.concatenate([zre, np.zeros(n_reg)]))
-        err_im = np.sum((a_im @ coeffs[1:] - zim) ** 2)
-        # fit imaginary part, predict real part (R_inf by least squares on the remainder)
-        design = np.zeros((n + n_reg, m))
-        design[:n] = a_im
-        design[n:] = np.sqrt(lam) * d
-        gamma, _ = nnls(design, np.concatenate([zim, np.zeros(n_reg)]))
-        rest = zre - a_re @ gamma
-        err_re = np.sum((rest - max(float(np.mean(rest)), 0.0)) ** 2)
+        design = _drt_lsq(a_re, a_im, d, within, w, lam, rows=("re",))
+        coeffs, _ = nnls(design, np.concatenate([zre * w, np.zeros(design.shape[0] - n)]))
+        err_im = np.sum(((a_im @ coeffs[1:] - zim) * w) ** 2)
+        # fit imaginary part, predict real part (R_inf by weighted least squares on the remainder)
+        design = _drt_lsq(a_re, a_im, d, within, w, lam, rows=("im",))
+        coeffs, _ = nnls(design, np.concatenate([zim * w, np.zeros(design.shape[0] - n)]))
+        rest = zre - a_re @ coeffs[1:]
+        r_inf = max(float(np.sum(rest * w * w) / np.sum(w * w)), 0.0)
+        err_re = np.sum(((rest - r_inf) * w) ** 2)
         scores.append(err_re + err_im)
     scores = np.asarray(scores)
     # The score is usually flat at small lambda (any lambda that does not over-smooth

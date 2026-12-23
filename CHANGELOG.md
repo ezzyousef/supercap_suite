@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased (fix/eis-drt)
+
+### Fixed (results change)
+- **Equivalent-circuit fits:** several circuits ended in local minima with residuals of 0.1–13 % on their own noise-free spectra, with parameters off by up to 100×:
+  - CPE + finite-Warburg Randles circuits;
+  - two-stage transmission lines, with and without L;
+  - Q + Ma supercapacitor circuits, with and without L;
+  - two-branch and two-stage supercapacitor circuits.
+
+  Multistart now adds a global stage: 24 Latin-hypercube starts over the whole parameter window, the best 6 polished, then basin hopping around the 3 best distinct minima. It is seeded, so fits are reproducible. Every library circuit now reproduces its own spectrum.
+- **Search windows:** the Y0, B and τ windows now also cover every value that can shape the measured frequency window. The old windows were centred on the heuristic seed and could exclude the true value (for example τ beyond the lowest frequency).
+- **Multistart is the default** for `fit_equivalent_circuit`, as the EIS tab already used. A fit takes about 2–10 s. Auto-fit's screening pass and shortlist keep the faster search, and its winner gets the full one.
+- **Sign check:** spectra where more than 80 % of points have Im(Z) > 0 are refused with a message about the Im(Z) sign setting, instead of being fitted about 5 % off.
+- **DRT:** residuals are weighted by 1/|Z| (`weighting="modulus"`, the new default; `"unit"` gives the old behaviour), and so is λ selection.
+  - Unweighted fits let the large low-frequency |Z| dominate: over-smoothed results missed the high-frequency points by 5–19 % of |Z|.
+  - A ridge on the collocation points beyond the measured range stops noise being fitted there as spurious resistance. At 0.5–2 % noise the total polarisation resistance had been 7–90 % too high.
+  - The "still rising" warning for blocking-electrode tails is now judged at the last measured τ.
+
 ## 2.4.0 (2026-12-23)
 
 Checked against downloaded reference data (CHI, Parstat, Powersuite and BioLogic files, published GCD/CV/Trasatti datasets) and a known-answer test suite of about 840 seeded cases. See `tests/test_online_reference_data.py` and `tests/test_known_truth_sweep.py`.
