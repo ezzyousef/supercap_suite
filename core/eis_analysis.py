@@ -30,6 +30,10 @@ def capacitance_from_eis(z_imag_ohm: float, frequency_hz: float, mass_g: float |
         raise ValueError("frequency_hz must be positive")
     if z_imag_ohm == 0:
         raise ValueError("z_imag_ohm cannot be zero (division by zero)")
+    if z_imag_ohm > 0:
+        raise ValueError(f"Z'' = {z_imag_ohm:g} ohm is positive at {frequency_hz:g} Hz: capacitive "
+                         "impedance has a negative imaginary part. Either the Im(Z) column is "
+                         "-Im(Z) and the sign setting is wrong, or the response is inductive here.")
     c = -1.0 / (2 * np.pi * frequency_hz * z_imag_ohm)
     if mass_g is not None:
         if mass_g <= 0:

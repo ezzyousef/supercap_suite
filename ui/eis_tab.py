@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt
 
-from core.data_io import load_data_file, list_excel_sheets, find_column, DataLoadError
+from core.data_io import load_data_file, list_excel_sheets, find_column, zim_is_negated, DataLoadError
 from core import eis_analysis as eis
 from core import circuit_library as circuits
 from .widgets import (
@@ -76,8 +76,9 @@ class EisTab(QWidget):
             "collecting one row per file (fitted parameters + reduced "
             "χ²) in the batch results table. Runs in the background, the "
             "window stays responsive. Uses the same inductive-loop-removal "
-            "and Im(Z) sign-convention settings as the single-file flow "
-            "above, which stays available for closer inspection of one "
+            "setting as the single-file flow; the Im(Z) sign is read from "
+            "each file's column name (-Im(Z) vs signed Im(Z)). The flow "
+            "above stays available for closer inspection of one "
             "spectrum at a time."
         )
         self.batch_btn.clicked.connect(self.on_import_multi_files)
@@ -495,8 +496,7 @@ class EisTab(QWidget):
             self.zre_combo.setCurrentText(zre_guess)
         if zim_guess:
             self.zim_combo.setCurrentText(zim_guess)
-            if zim_guess.lower().startswith("-"):
-                self.zim_sign_combo.setCurrentIndex(0)
+            self.zim_sign_combo.setCurrentIndex(0 if zim_is_negated(zim_guess) else 1)
         if f_guess:
             self.freq_combo.setCurrentText(f_guess)
 
@@ -1164,7 +1164,6 @@ class EisTab(QWidget):
             QMessageBox.warning(self, "No circuit selected", "Choose a circuit from the list first.")
             return
 
-        zim_sign_idx = self.zim_sign_combo.currentIndex()
         inductance_on = self.inductance_checkbox.isChecked()
 
         # Loading files, auto-detecting columns, and any per-file cycle
@@ -1214,7 +1213,7 @@ class EisTab(QWidget):
                 failures.append(f"{fname}: selected columns are not numeric, skipped")
                 continue
 
-            zim = -zim_raw if zim_sign_idx == 0 else zim_raw
+            zim = -zim_raw if zim_is_negated(zim_col) else zim_raw
             order = np.argsort(-freq)
             freq, zre, zim = freq[order], zre[order], zim[order]
             if inductance_on:

@@ -106,8 +106,12 @@ def peak_current_capacitive_diffusive_split(scan_rates_v_per_s: np.ndarray,
         raise ValueError("Need at least 3 scan rates for a meaningful k1/k2 fit")
     if len(scan_rates) != len(peaks):
         raise ValueError("scan_rates_v_per_s and peak_currents_a must be the same length")
-    if np.any(scan_rates <= 0):
+    if not np.all(np.isfinite(scan_rates)) or np.any(scan_rates <= 0):
         raise ValueError("scan_rates_v_per_s must all be positive")
+    if not np.all(np.isfinite(peaks)):
+        raise ValueError("peak_currents_a must be finite")
+    if np.unique(scan_rates).size < 2:
+        raise ValueError("Need at least 2 different scan rates to separate k1 and k2")
 
     sqrt_v = np.sqrt(scan_rates)
     i_over_sqrt_v = peaks / sqrt_v
@@ -170,6 +174,8 @@ def capacitive_diffusive_split(voltage_v: np.ndarray, currents_by_scan_rate: dic
     scan_rates = np.array(sorted(currents_by_scan_rate.keys()), dtype=float)
     if len(scan_rates) < 2:
         raise ValueError("Need at least 2 scan rates (3+ recommended) to fit k1, k2")
+    if not np.all(np.isfinite(scan_rates)) or np.any(scan_rates <= 0):
+        raise ValueError("Scan rates must all be positive")
 
     currents = np.array([np.asarray(currents_by_scan_rate[v], dtype=float) for v in scan_rates])
     for row in currents:

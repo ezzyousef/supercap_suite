@@ -66,8 +66,10 @@ def trasatti_analysis(scan_rates_v_per_s: np.ndarray, capacitance_f_per_g: np.nd
                           "but statistically unvalidated line.")
     if len(v) != len(q):
         raise ValueError("scan_rates_v_per_s and capacitance_f_per_g must be the same length")
-    if np.any(v <= 0) or np.any(q <= 0):
+    if not (np.all(np.isfinite(v)) and np.all(np.isfinite(q))) or np.any(v <= 0) or np.any(q <= 0):
         raise ValueError("scan_rates_v_per_s and capacitance_f_per_g must be strictly positive")
+    if np.unique(v).size < 2:
+        raise ValueError("Need at least 2 different scan rates for the Trasatti extrapolation")
 
     inv_sqrt_v = 1.0 / np.sqrt(v)
     sqrt_v = np.sqrt(v)

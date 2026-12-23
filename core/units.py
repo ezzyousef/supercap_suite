@@ -52,6 +52,8 @@ BASE_UNIT = {category: next(u for u, m in units.items() if m == 1.0)
 def units_for(category: str) -> list[str]:
     """Ordered unit names for a category, smallest scale first -- the
     order a unit dropdown should list them in."""
+    if category not in CATEGORIES:
+        raise ValueError(f"Unknown unit category '{category}'. Choose from {sorted(CATEGORIES)}.")
     units = CATEGORIES[category]
     return sorted(units, key=lambda u: units[u])
 
