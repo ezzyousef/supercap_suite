@@ -24,26 +24,55 @@ def total_capacitance_from_cv(voltage_v: np.ndarray, current_a: np.ndarray,
     sweep), aligned arrays; current in amps. `voltage_window_v` defaults to
     max(v) - min(v) of the supplied cycle.
     """
+    _check_scan_rate(scan_rate_v_per_s)
     voltage_v = np.asarray(voltage_v, dtype=float)
-    current_a = np.asarray(current_a, dtype=float)
-    if len(voltage_v) != len(current_a):
-        raise ValueError("voltage_v and current_a must be the same length")
-    if len(voltage_v) < 3:
-        raise ValueError("Need at least 3 points to integrate a cycle")
-    if scan_rate_v_per_s <= 0:
-        raise ValueError("scan_rate_v_per_s must be positive")
+    enclosed_area, _n = loop_area_per_cycle(voltage_v, current_a)  # units: A*V
 
     dv = voltage_window_v if voltage_window_v is not None else (np.max(voltage_v) - np.min(voltage_v))
-    if dv <= 0:
+    if not np.isfinite(dv) or dv <= 0:
         raise ValueError("voltage_window_v must be positive")
 
-    v = voltage_v if np.isclose(voltage_v[0], voltage_v[-1]) else np.append(voltage_v, voltage_v[0])
-    i = current_a if len(v) == len(current_a) else np.append(current_a, current_a[0])
-
-    trapz_fn = getattr(np, "trapezoid", None) or np.trapz
-    enclosed_area = np.abs(trapz_fn(i, v))  # units: A*V
-
     return enclosed_area / (2.0 * scan_rate_v_per_s * dv)
+
+
+def _check_scan_rate(scan_rate_v_per_s):
+    if not (np.isfinite(scan_rate_v_per_s) and scan_rate_v_per_s > 0):
+        raise ValueError("scan_rate_v_per_s must be positive")
+
+
+def loop_area_per_cycle(voltage_v: np.ndarray, current_a: np.ndarray) -> tuple[float, int]:
+    """(|closed-loop integral of I dV| per cycle, number of cycles) of a CV trace.
+
+    The trace is closed (last point joined to the first) if it is not already. Stacked
+    cycles enclose the loop once per cycle, so the area is divided by the number of closed
+    cycles: the total potential travelled / (2 x window), rounded, confirmed by
+    `count_cycles` (sweep reversals over >= 20 % of the window, robust to noise). A trace
+    that sweeps in one direction only is not a loop and is refused.
+    """
+    v = np.asarray(voltage_v, dtype=float)
+    i = np.asarray(current_a, dtype=float)
+    if len(v) != len(i):
+        raise ValueError("voltage_v and current_a must be the same length")
+    if len(v) < 3:
+        raise ValueError("Need at least 3 points to integrate a cycle")
+    if not (np.all(np.isfinite(v)) and np.all(np.isfinite(i))):
+        raise ValueError("Voltage/current contain NaN or infinite values")
+    window = float(np.max(v) - np.min(v))
+    if window <= 0:
+        raise ValueError("The potential does not change; this is not a CV cycle")
+    sweeps = count_cycles(v)
+    if sweeps < 1.0:
+        raise ValueError("The selected rows sweep the potential in one direction only; "
+                         "a CV capacitance needs a closed cycle (forward + reverse sweep)")
+    n = 1
+    if sweeps >= 1.75:
+        travelled = float(np.sum(np.abs(np.diff(v))))
+        n = max(1, int(round(travelled / (2.0 * window))))
+
+    vc = v if np.isclose(v[0], v[-1]) else np.append(v, v[0])
+    ic = i if len(vc) == len(i) else np.append(i, i[0])
+    trapz_fn = getattr(np, "trapezoid", None) or np.trapz
+    return float(np.abs(trapz_fn(ic, vc))) / n, n
 
 
 def capacitance_from_cv(voltage_v: np.ndarray, current_a: np.ndarray,
@@ -97,18 +126,10 @@ def specific_capacity_from_cv(voltage_v: np.ndarray, current_a: np.ndarray,
 
     (Same integral as capacitance_from_cv but without dividing by dV.)
     """
-    voltage_v = np.asarray(voltage_v, dtype=float)
-    current_a = np.asarray(current_a, dtype=float)
-    if len(voltage_v) != len(current_a):
-        raise ValueError("voltage_v and current_a must be the same length")
-    if mass_g <= 0 or scan_rate_v_per_s <= 0:
+    if not (np.isfinite(mass_g) and mass_g > 0):
         raise ValueError("mass_g and scan_rate_v_per_s must be positive")
-
-    v = voltage_v if np.isclose(voltage_v[0], voltage_v[-1]) else np.append(voltage_v, voltage_v[0])
-    i = current_a if len(v) == len(current_a) else np.append(current_a, current_a[0])
-
-    trapz_fn = getattr(np, "trapezoid", None) or np.trapz
-    enclosed_area = np.abs(trapz_fn(i, v))
+    _check_scan_rate(scan_rate_v_per_s)
+    enclosed_area, _n = loop_area_per_cycle(voltage_v, current_a)
 
     return enclosed_area / (2.0 * mass_g * scan_rate_v_per_s)
 
@@ -124,6 +145,14 @@ def b_value_from_log_log(scan_rates_v_per_s: np.ndarray, peak_currents_a: np.nda
     peak_currents_a = np.asarray(peak_currents_a, dtype=float)
     if len(scan_rates_v_per_s) < 2:
         raise ValueError("Need at least 2 scan rates to fit a slope")
+    if len(scan_rates_v_per_s) != len(peak_currents_a):
+        raise ValueError("scan rates and peak currents must be the same length")
+    if not (np.all(np.isfinite(scan_rates_v_per_s)) and np.all(scan_rates_v_per_s > 0)):
+        raise ValueError("Scan rates must be positive finite numbers")
+    if not (np.all(np.isfinite(peak_currents_a)) and np.all(peak_currents_a != 0)):
+        raise ValueError("Peak currents must be finite and non-zero")
+    if np.unique(scan_rates_v_per_s).size < 2:
+        raise ValueError("Need at least 2 different scan rates to fit a slope")
     log_v = np.log(scan_rates_v_per_s)
     log_i = np.log(np.abs(peak_currents_a))
     slope, _intercept = np.polyfit(log_v, log_i, 1)

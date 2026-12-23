@@ -152,3 +152,48 @@ def test_load_pdf_extracts_title_header_units_table(tmp_path):
     assert find_column(df, "temp_c") == "Temperature"
     assert find_column(df, "heat_flow") == "Heat Flow (Normalized)"
     assert find_column(df, "time_s") == "Time"
+
+
+# --- Regressions found by the reference-data validation (impedance.py example files) ---------------
+
+def test_headerless_numeric_csv_keeps_first_row(tmp_path):
+    p = tmp_path / "eis.csv"
+    p.write_text("0.001,0.05,-0.02\n0.01,0.04,-0.01\n0.1,0.03,-0.005\n", encoding="utf-8")
+    df = load_data_file(str(p))
+    assert len(df) == 3
+    assert df.iloc[0].tolist() == pytest.approx([0.001, 0.05, -0.02])
+
+
+def _mpt(names, row):
+    hdr = ["EC-Lab ASCII FILE", "Nb header lines : 4", "", "\t".join(names) + "\t"]
+    return "\n".join(hdr + ["\t".join(row) + "\t"] * 3) + "\n"
+
+
+def test_mpt_header_shorter_than_rows_is_refused(tmp_path):
+    from core.data_io import DataLoadError
+    p = tmp_path / "shifted.mpt"
+    p.write_text(_mpt(["Re(Z)/Ohm", "-Im(Z)/Ohm"], ["1000", "65.4", "0.39"]), encoding="latin-1")
+    with pytest.raises(DataLoadError, match="2 column names"):
+        load_data_file(str(p))
+
+
+def test_mpt_with_matching_header_still_loads(tmp_path):
+    p = tmp_path / "ok.mpt"
+    p.write_text(_mpt(["freq/Hz", "Re(Z)/Ohm", "-Im(Z)/Ohm"], ["1000", "65.4", "0.39"]), encoding="latin-1")
+    df = load_data_file(str(p))
+    assert df[find_column(df, "z_re")].iloc[0] == pytest.approx(65.4)
+
+
+@pytest.mark.parametrize("zre, zim, negated", [
+    ("Re(Z)/Ohm", "-Im(Z)/Ohm", True),       # EC-Lab
+    ("Re(Z)/Ohm", "Im(Z)/Ohm", False),
+    (" Z'/ohm", ' Z"/ohm', False),           # CHI
+    ("Zre (ohms)", "Zim (ohms)", False),     # Parstat / VersaStudio
+    (" Zre", " Zimg", False),                # Powersuite
+])
+def test_impedance_column_aliases_and_sign(zre, zim, negated):
+    from core.data_io import zim_is_negated
+    df = pd.DataFrame({"Frequency (Hz)": [1.0], zre: [2.0], zim: [-3.0], " Z/ohm": [3.6]})
+    assert find_column(df, "z_re") == zre
+    assert find_column(df, "z_im") == zim
+    assert zim_is_negated(zim) is negated

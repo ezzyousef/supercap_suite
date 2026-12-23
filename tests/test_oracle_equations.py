@@ -151,9 +151,12 @@ def test_cv_with_series_resistance_stays_close_when_rc_is_short():
     assert CV.total_capacitance_from_cv(v, i, 0.05) == pytest.approx(2.0 * (1 - 2 * 0.1 / 20), rel=1e-2)
 
 
-def test_cv_two_stacked_cycles_double_the_naive_integral():
+def test_cv_two_stacked_cycles_are_averaged_per_cycle():
+    # Two stacked cycles enclose the loop twice (naive integral = 2x); the app divides the
+    # loop area by the number of closed cycles, so C is the 2 F of one cycle.
     v, i = triangle_cv(cycles=2)
-    assert CV.total_capacitance_from_cv(v, i, 0.05) == pytest.approx(4.0, rel=5e-3)   # why the app warns
+    assert CV.total_capacitance_from_cv(v, i, 0.05) == pytest.approx(2.0, rel=5e-3)
+    assert CV.loop_area_per_cycle(v, i)[1] == 2
     assert CV.count_cycles(v) == pytest.approx(2.0, abs=0.3)
 
 

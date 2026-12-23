@@ -588,7 +588,7 @@ class GcdTab(QWidget):
 
             ir_drop = gcd.estimate_ir_drop(t_seg, v_seg)
             esr = (gcd.esr_from_ir_drop(ir_drop, current_a, self.reversal_check.isChecked())
-                   if current_a > 0 else float("nan"))
+                   if current_a > 0 and ir_drop >= 0 else float("nan"))
             e_density, p_density, e_unit, p_unit = _energy_power(c, result, basis, cfg_idx)
 
             row = {
@@ -706,7 +706,7 @@ class GcdTab(QWidget):
 
         ir_drop = gcd.estimate_ir_drop(t, v)
         esr = (gcd.esr_from_ir_drop(ir_drop, current_a, self.reversal_check.isChecked())
-               if current_a > 0 else float("nan"))
+               if current_a > 0 and ir_drop >= 0 else float("nan"))
         cfg_idx = self.config_combo.currentIndex()
         e_density, p_density, e_unit, p_unit = _energy_power(c, result, basis, cfg_idx)
 

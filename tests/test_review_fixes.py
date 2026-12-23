@@ -40,7 +40,7 @@ def test_esr_convention_for_a_current_reversal():
     assert gcd.esr_from_ir_drop(drop, 0.01, current_reverses=True) == pytest.approx(2.0, rel=1e-3)
     t, v = _discharge(reversal=False)
     drop = gcd.estimate_ir_drop(t, v)
-    assert gcd.esr_from_ir_drop(drop, 0.01) == pytest.approx(2.0, rel=1e-3)
+    assert gcd.esr_from_ir_drop(drop, 0.01, current_reverses=False) == pytest.approx(2.0, rel=1e-3)
 
 
 def test_cv_cycle_counter_sees_stacked_cycles():

@@ -38,7 +38,8 @@ def test_scan_rate_50mv_per_s_equals_0p05v_per_s_downstream():
     specific capacitance from the same CV cycle."""
     import numpy as np
 
-    v = np.linspace(-0.5, 0.5, 200)
+    up = np.linspace(-0.5, 0.5, 200)
+    v = np.concatenate([up, up[::-1][1:]])  # one closed cycle (forward + reverse sweep)
     i = 0.01 * np.sign(np.gradient(v))  # roughly rectangular CV shape
     mass_g = 0.005
 

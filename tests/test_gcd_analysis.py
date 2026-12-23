@@ -42,8 +42,9 @@ def test_classify_discharge_linearity_detects_nonlinear_curve():
 
 
 def test_esr_from_ir_drop():
-    # ESR = IR_drop / I
-    assert gcd.esr_from_ir_drop(ir_drop_v=0.1, current_a=0.5) == pytest.approx(0.2)
+    # from rest: ESR = IR_drop / I; after a current reversal (the default): IR_drop / 2I
+    assert gcd.esr_from_ir_drop(ir_drop_v=0.1, current_a=0.5, current_reverses=False) == pytest.approx(0.2)
+    assert gcd.esr_from_ir_drop(ir_drop_v=0.1, current_a=0.5) == pytest.approx(0.1)
 
 
 def test_energy_and_power_density_known_values():

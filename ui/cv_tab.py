@@ -541,10 +541,10 @@ class CvTab(QWidget):
         if n_cycles >= 1.75:
             answer = QMessageBox.warning(
                 self, "More than one cycle selected",
-                f"The selected rows look like about {n_cycles:.0f} CV cycles. Integrating them "
-                f"together adds up their charge, so the capacitance would be about "
-                f"{n_cycles:.0f}× too large.\n\nNarrow the start/end rows (or pick a cycle) "
-                f"to one closed cycle. Proceed anyway?",
+                f"The selected rows look like about {n_cycles:.0f} CV cycles. The result will be "
+                f"the average over these cycles (the loop area is divided by the number of "
+                f"cycles), which hides any change from cycle to cycle.\n\nNarrow the start/end "
+                f"rows (or pick a cycle) to analyse one cycle. Proceed with the average?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No)
             if answer != QMessageBox.StandardButton.Yes:

@@ -90,6 +90,86 @@ class Segment:
                 f"(Δt={self.duration_s:.4g} s, ΔV={self.voltage_window_v:.4g} V)")
 
 
+NOISE_PROMINENCE_SIGMAS = 8.0
+JUMP_LR_THRESHOLD = 25.0
+
+
+def _refine_turn(t, v, b, lo, hi):
+    """Turning-point index near b (between neighbouring boundaries lo and hi) from a
+    two-piece straight-line fit with a free jump at the break: over the window covering
+    half of each neighbouring segment, the break c (last point of the first piece) that
+    minimises the total squared error of the two independent line fits. Allowing the jump
+    keeps an IR step at current reversal from biasing the turn (two continuous lines would
+    meet before the reversal). A continuous hinge (two lines meeting at the turn) is also
+    fitted and preferred unless the jump is clearly significant. Returns b if the window is too short."""
+    A = b - (b - lo) // 2
+    B = b + (hi - b) // 2
+    if (b - A) < 5 or (B - b) < 5:
+        return b
+    tt = t[A:B + 1] - t[b]
+    vv = v[A:B + 1]
+    scale = float(np.max(np.abs(tt))) or 1.0
+    tt = tt / scale
+
+    m = len(tt)
+    z = np.zeros(1)
+    c1, ct, cy, ctt, cty, cyy = (np.concatenate([z, np.cumsum(q)])
+                                 for q in (np.ones(m), tt, vv, tt * tt, tt * vv, vv * vv))
+    cand = np.arange(3, m - 3)           # break c: first piece 0..c, second c+1..m-1
+    if cand.size == 0:
+        return b
+
+    def line_sse(i, j):                  # SSE of a line through points i..j-1 (arrays of i, j)
+        n_ = c1[j] - c1[i]
+        sx, sy = ct[j] - ct[i], cy[j] - cy[i]
+        vx = (ctt[j] - ctt[i]) - sx * sx / n_
+        vy = (cyy[j] - cyy[i]) - sy * sy / n_
+        cxy = (cty[j] - cty[i]) - sx * sy / n_
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return vy - np.where(vx > 0, cxy * cxy / vx, 0.0)
+
+    sse_j = line_sse(np.zeros_like(cand), cand + 1) + line_sse(cand + 1, np.full_like(cand, m))
+    k = int(np.argmin(sse_j))
+    best_j, c_j = float(sse_j[k]), int(cand[k])
+
+    # Continuous model (hinge, no jump): v = a + s1*min(t - t_c, 0) + s2*max(t - t_c, 0),
+    # normal equations built from the same cumulative sums (left: points < c, right: >= c).
+    tc = tt[cand]
+    nL, nR = c1[cand], m - c1[cand]
+    s1L, s1R = ct[cand], ct[m] - ct[cand]
+    s2L, s2R = ctt[cand], ctt[m] - ctt[cand]
+    syL, syR = cy[cand], cy[m] - cy[cand]
+    sxyL, sxyR = cty[cand], cty[m] - cty[cand]
+    dL = s1L - nL * tc                   # sum of (t - tc) on the left
+    dR = s1R - nR * tc
+    dLL = s2L - 2 * tc * s1L + nL * tc * tc
+    dRR = s2R - 2 * tc * s1R + nR * tc * tc
+    yL = sxyL - tc * syL
+    yR = sxyR - tc * syR
+    G = np.zeros((cand.size, 3, 3))
+    G[:, 0, 0] = m
+    G[:, 0, 1] = G[:, 1, 0] = dL
+    G[:, 0, 2] = G[:, 2, 0] = dR
+    G[:, 1, 1] = dLL
+    G[:, 2, 2] = dRR
+    rhs = np.stack([np.full(cand.size, cy[m]), yL, yR], axis=1)
+    ok = np.abs(np.linalg.det(G)) > 1e-300
+    if not ok.any():
+        return A + c_j
+    coef = np.linalg.solve(G[ok], rhs[ok][..., None])[..., 0]
+    sse_h = cyy[m] - np.sum(coef * rhs[ok], axis=1)          # SSE = y'y - beta'X'y
+    kh = int(np.argmin(sse_h))
+    best_h, c_h = float(sse_h[kh]), int(cand[ok][kh])
+
+    # Keep the jump only when the data clearly need it: likelihood-ratio statistic
+    # m*ln(SSE_hinge/SSE_jump) > 25 (about a 5-sigma jump). A BIC-size penalty (ln m) picks
+    # a spurious jump at ~2 % of jump-free turns, and the free-jump break is then several
+    # samples off; a real IR step at reversal gives a statistic in the hundreds or more.
+    floor = 1e-300
+    lr = m * np.log(max(best_h, floor) / max(best_j, floor))
+    return A + (c_j if lr > JUMP_LR_THRESHOLD else c_h)
+
+
 def detect_charge_discharge_segments(t_s: np.ndarray, v_v: np.ndarray,
                                       prominence_fraction: float = 0.02,
                                       min_segment_points: int = 5) -> list[Segment]:
@@ -122,7 +202,10 @@ def detect_charge_discharge_segments(t_s: np.ndarray, v_v: np.ndarray,
         raise ValueError("Voltage does not vary over this series -- cannot detect charge/discharge segments")
 
     from scipy.signal import find_peaks
-    prominence = max(v_range * prominence_fraction, 1e-12)
+    # A noise maximum on a ramp can stand ~7 sigma above its neighbours in a few thousand
+    # points; real turning points stand a whole voltage window high. So the threshold is the
+    # larger of the fraction of the range and 8 x the measured point-to-point noise.
+    prominence = max(v_range * prominence_fraction, NOISE_PROMINENCE_SIGMAS * voltage_noise_sigma(v), 1e-12)
     peak_idx, _ = find_peaks(v, prominence=prominence)
     trough_idx, _ = find_peaks(-v, prominence=prominence)
 
@@ -137,6 +220,14 @@ def detect_charge_discharge_segments(t_s: np.ndarray, v_v: np.ndarray,
         merged[-1] = n - 1
     if len(merged) < 2:
         merged = [0, n - 1]
+    sigma = voltage_noise_sigma(v)
+    step = float(np.median(np.abs(np.diff(v))))
+    if len(merged) > 2 and sigma > 0.25 * step:
+        # Noisy trace: the highest/lowest noisy sample can lie many samples from the true
+        # turning point, which skews half-cycle durations (coulombic efficiency is a time
+        # ratio). Re-place each turn by a two-piece line fit with a free jump (_refine_turn).
+        for k in range(1, len(merged) - 1):
+            merged[k] = _refine_turn(t, v, merged[k], merged[k - 1], merged[k + 1])
 
     segments = []
     for i in range(len(merged) - 1):
@@ -164,10 +255,12 @@ def total_capacitance_gcd_normal(current_a: float, discharge_time_s: float,
     divide by mass (g), electrode area (cm2), or electrode volume (cm3)
     for gravimetric/areal/volumetric capacitance respectively.
     """
-    if voltage_window_v <= 0:
+    if not (np.isfinite(voltage_window_v) and voltage_window_v > 0):
         raise ValueError("voltage_window_v must be positive")
-    if discharge_time_s < 0 or current_a < 0:
-        raise ValueError("discharge_time_s and current_a must be non-negative")
+    if not (np.isfinite(discharge_time_s) and discharge_time_s >= 0):
+        raise ValueError("discharge_time_s must be non-negative")
+    if not (np.isfinite(current_a) and current_a > 0):
+        raise ValueError("current_a must be positive (a discharge at 0 A has no capacitance)")
     return (current_a * discharge_time_s) / voltage_window_v
 
 
@@ -217,6 +310,48 @@ def volumetric_capacitance_gcd_normal(current_a: float, discharge_time_s: float,
     return c_total / volume_cm3
 
 
+def end_voltages(t_s: np.ndarray, v_v: np.ndarray, fraction: float = 0.05,
+                 min_points: int = 5, max_points: int = 50) -> tuple[float, float]:
+    """Start and end voltage of a discharge segment, each from a quadratic least-squares fit
+    to the first/last few points (5 % of the segment, 5-50 points) evaluated at the end time.
+
+    The raw end points (or max(v) - min(v)) carry the full voltage noise and, through the
+    max/min, a bias of about +3 sigma at each end; the local fit removes the bias and most of
+    the noise, and is exact for noise-free data up to second order in the curvature.
+    Segments shorter than 3 * min_points use the raw end points.
+    """
+    t = np.asarray(t_s, dtype=float)
+    v = np.asarray(v_v, dtype=float)
+    n = len(v)
+    if n < 3 * min_points:
+        return float(v[0]), float(v[-1])
+    m = int(min(max(min_points, round(fraction * n)), max_points))
+    sigma = voltage_noise_sigma(v)
+
+    def at_end(tt, vv, t0, raw):
+        u = tt - t0
+        span = np.max(np.abs(u))
+        if not np.isfinite(span) or span <= 0:
+            return raw
+        fit = float(np.polyval(np.polyfit(u / span, vv, 2), 0.0))
+        # Keep the fit only where it differs from the raw point by no more than the noise: a
+        # curve that bends sharply at the end (a battery-like sqrt drop) is not quadratic over
+        # the fit window, and there the raw point is the unbiased choice.
+        return fit if abs(fit - raw) <= 3.0 * sigma else raw
+
+    return at_end(t[:m], v[:m], t[0], float(v[0])), at_end(t[-m:], v[-m:], t[-1], float(v[-1]))
+
+
+def voltage_noise_sigma(v_v: np.ndarray) -> float:
+    """Robust standard deviation of point-to-point voltage noise: MAD of the second
+    differences / sqrt(6) (second differences remove the smooth discharge curve)."""
+    d2 = np.diff(np.asarray(v_v, dtype=float), 2)
+    d2 = d2[np.isfinite(d2)]
+    if d2.size < 3:
+        return 0.0
+    return float(1.4826 * np.median(np.abs(d2 - np.median(d2))) / np.sqrt(6.0))
+
+
 def total_capacitance_gcd_integral(t_s: np.ndarray, v_v: np.ndarray, current_a: float,
                                     voltage_window_v: float | None = None) -> float:
     """TOTAL (non-normalized) capacitance in Farads, integral form for
@@ -236,8 +371,11 @@ def total_capacitance_gcd_integral(t_s: np.ndarray, v_v: np.ndarray, current_a: 
         raise ValueError("Need at least 2 points to integrate")
     if current_a < 0:
         raise ValueError("current_a must be non-negative")
+    if not (np.all(np.isfinite(t_s)) and np.all(np.isfinite(v_v))):
+        raise ValueError("t_s and v_v must not contain NaN or infinite values")
 
-    dv = voltage_window_v if voltage_window_v is not None else (np.max(v_v) - np.min(v_v))
+    v_start, v_end = end_voltages(t_s, v_v)
+    dv = voltage_window_v if voltage_window_v is not None else (v_start - v_end)
     if dv <= 0:
         raise ValueError("voltage_window_v must be positive")
 
@@ -245,8 +383,10 @@ def total_capacitance_gcd_integral(t_s: np.ndarray, v_v: np.ndarray, current_a: 
     # Integrate V above the end-of-discharge voltage, not absolute V: for a linear
     # discharge this reduces exactly to I*dt/dV, whereas absolute V adds a spurious
     # 2*I*V_min*dt/dV**2 whenever the window does not end at 0 V (or goes negative,
-    # as a three-electrode window vs. a reference often does).
-    integral_v_dt = trapz_fn(v_v - np.min(v_v), t_s)  # units: V*s
+    # as a three-electrode window vs. a reference often does). The end voltage is a
+    # local fit, not min(v): with voltage noise min(v) sits ~3 sigma below the true end
+    # and biases C high by ~6 sigma/dV.
+    integral_v_dt = trapz_fn(v_v - v_end, t_s)  # units: V*s
 
     return (2.0 * current_a * integral_v_dt) / (dv ** 2)
 
@@ -294,12 +434,19 @@ def volumetric_capacitance_gcd_integral(t_s: np.ndarray, v_v: np.ndarray, curren
 
 
 def ir_drop_end_index(t_s: np.ndarray, v_v: np.ndarray, factor: float = 5.0,
-                      max_fraction: float = 0.1) -> int:
+                      max_fraction: float = 0.1, max_time_fraction: float = 0.01,
+                      jump_factor: float = 3.0) -> int:
     """Index of the first point after the IR step at the start of a discharge.
 
     The step is the run of leading points whose |dV/dt| exceeds `factor` times the
     typical slope of the rest of the discharge (median over its middle half), limited to
-    the first `max_fraction` of the points. Returns 0 when there is no such step.
+    the first `max_fraction` of the points and, after the first interval, to the first
+    `max_time_fraction` of the discharge time: an ohmic step is (nearly) instantaneous, so
+    a steep but gradual start (pseudocapacitive discharge) is capacitive charge, not IR.
+    Repeated timestamps (instruments log the step at the time of the last charge point)
+    count as part of the step. Each step interval must also be a jump: steeper than
+    `jump_factor` times the intervals right after it (see `_is_jump`). Returns 0 when there is
+    no such step.
     """
     t_s = np.asarray(t_s, dtype=float)
     v_v = np.asarray(v_v, dtype=float)
@@ -311,8 +458,9 @@ def ir_drop_end_index(t_s: np.ndarray, v_v: np.ndarray, factor: float = 5.0,
     same_time = dt <= 0
     dt[same_time] = np.nan
     slope = dv / dt
-    # Instruments often log the IR step at the same timestamp as the last charge point.
-    slope[same_time & (dv > 0)] = np.inf
+    # Instruments often log the IR step at the same timestamp as the last charge point, and
+    # some repeat a timestamp with no change: both belong to the step, not to the discharge.
+    slope[same_time] = np.inf
     mid = slope[n // 4: 3 * n // 4]
     mid = mid[np.isfinite(mid)]
     typical = np.median(mid) if mid.size else np.nan
@@ -320,16 +468,66 @@ def ir_drop_end_index(t_s: np.ndarray, v_v: np.ndarray, factor: float = 5.0,
         return 0
     k = 0
     limit = max(1, int(max_fraction * n))
-    while k < limit and not np.isnan(slope[k]) and slope[k] > factor * typical:
+    t_limit = t_s[0] + max_time_fraction * (t_s[-1] - t_s[0])
+    while (k < limit and not np.isnan(slope[k]) and slope[k] > factor * typical
+           and (k == 0 or t_s[k] <= t_limit) and _is_jump(slope, k, jump_factor)):
         k += 1
     return k
 
 
+def _is_jump(slope, k, jump_factor):
+    """True if interval k is a discontinuity: its |dV/dt| is more than `jump_factor` times the
+    median of the next three intervals. A steep but continuous start (low differential
+    capacitance near the top of a pseudocapacitive discharge) changes slope smoothly from one
+    sample to the next and is not an IR step."""
+    after = slope[k + 1:k + 4]
+    after = after[np.isfinite(after)]
+    if after.size == 0:
+        return True
+    return bool(slope[k] > jump_factor * np.median(after))
+
+
 def _discharge_window(t_s, v_v, exclude_ir_drop: bool):
     """(t, v, ir_drop_v) for the part of the discharge used for capacitance."""
+    if len(t_s) != len(v_v):
+        raise ValueError("t_s and v_v must be the same length")
+    if len(t_s) < 2:
+        raise ValueError("Need at least 2 points in the discharge segment")
+    if not (np.all(np.isfinite(t_s)) and np.all(np.isfinite(v_v))):
+        raise ValueError("Discharge segment contains NaN or infinite time/voltage values; "
+                         "remove or interpolate them first")
     k = ir_drop_end_index(t_s, v_v) if exclude_ir_drop else 0
     ir = float(v_v[0] - v_v[k]) if k > 0 else 0.0
     return t_s[k:], v_v[k:], ir
+
+
+def _linear_fit_capacitance(t_s, v_v, current_a):
+    """(C_total, dV) for a linear discharge: C = I*dt/dV with dV from `end_voltages`
+    (max(v) - min(v) is inflated by ~3 sigma at each end with voltage noise, so C was biased
+    low). When the least-squares slope agrees with that chord within its noise, C = I/|slope|
+    is returned instead: identical for a linear trace, and much less noisy."""
+    if not (np.isfinite(current_a) and current_a > 0):
+        raise ValueError("current_a must be positive (a discharge at 0 A has no capacitance)")
+    t = np.asarray(t_s, dtype=float)
+    v = np.asarray(v_v, dtype=float)
+    if len(t) < 2 or float(t[-1] - t[0]) <= 0:
+        raise ValueError("Need at least 2 time-ordered points")
+    dt = float(t[-1] - t[0])
+    v_start, v_end = end_voltages(t, v)
+    dv_chord = float(v_start - v_end)
+    if not np.isfinite(dv_chord) or dv_chord <= 0:
+        raise ValueError("Discharge voltage does not fall; capacitance is undefined")
+    c_chord = current_a * dt / dv_chord
+    slope = float(np.polyfit(t - t[0], v, 1)[0])
+    if slope < 0 and np.isfinite(slope):
+        c_slope = current_a / abs(slope)
+        # The chord (I*dt/dV) is the defined quantity; the slope estimate is used only when it
+        # agrees with the chord within the chord's own noise, i.e. when the difference is noise
+        # and not curvature, because there it is far more precise.
+        chord_rel_sd = 0.6 * np.sqrt(2.0) * voltage_noise_sigma(v) / dv_chord
+        if abs(c_slope / c_chord - 1.0) <= 3.0 * chord_rel_sd:
+            return c_slope, abs(slope) * dt
+    return c_chord, dv_chord
 
 
 def capacitance_gcd_auto(t_s: np.ndarray, v_v: np.ndarray, current_a: float,
@@ -348,15 +546,19 @@ def capacitance_gcd_auto(t_s: np.ndarray, v_v: np.ndarray, current_a: float,
     """
     t_s = np.asarray(t_s, dtype=float)
     v_v = np.asarray(v_v, dtype=float)
+    if mass_g <= 0:
+        raise ValueError("mass_g must be positive")
     t_s, v_v, ir = _discharge_window(t_s, v_v, exclude_ir_drop)
     lin = classify_discharge_linearity(t_s, v_v, r2_threshold=r2_threshold)
-    dv = float(np.max(v_v) - np.min(v_v))
     dt = float(t_s[-1] - t_s[0])
 
     if lin.is_linear:
-        c = capacitance_gcd_normal(current_a, dt, dv, mass_g)
+        c_total, dv = _linear_fit_capacitance(t_s, v_v, current_a)
+        c = c_total / mass_g
         method = "normal (linear discharge)"
     else:
+        v_start, v_end = end_voltages(t_s, v_v)
+        dv = float(v_start - v_end)
         c = capacitance_gcd_integral(t_s, v_v, current_a, mass_g, voltage_window_v=dv)
         method = "integral (non-linear discharge)"
 
@@ -385,13 +587,14 @@ def total_capacitance_gcd_auto(t_s: np.ndarray, v_v: np.ndarray, current_a: floa
     v_v = np.asarray(v_v, dtype=float)
     t_s, v_v, ir = _discharge_window(t_s, v_v, exclude_ir_drop)
     lin = classify_discharge_linearity(t_s, v_v, r2_threshold=r2_threshold)
-    dv = float(np.max(v_v) - np.min(v_v))
     dt = float(t_s[-1] - t_s[0])
 
     if lin.is_linear:
-        c = total_capacitance_gcd_normal(current_a, dt, dv)
+        c, dv = _linear_fit_capacitance(t_s, v_v, current_a)
         method = "normal (linear discharge)"
     else:
+        v_start, v_end = end_voltages(t_s, v_v)
+        dv = float(v_start - v_end)
         c = total_capacitance_gcd_integral(t_s, v_v, current_a, voltage_window_v=dv)
         method = "integral (non-linear discharge)"
 
@@ -429,17 +632,21 @@ def estimate_ir_drop(t_s: np.ndarray, v_v: np.ndarray) -> float:
     return float(abs(v_v[0] - v_v[k]))
 
 
-def esr_from_ir_drop(ir_drop_v: float, current_a: float, current_reverses: bool = False) -> float:
+def esr_from_ir_drop(ir_drop_v: float, current_a: float, current_reverses: bool = True) -> float:
     """ESR (ohm) from the IR step.
 
     The step equals the change in current times the resistance. When the discharge
     starts straight after charging, the current jumps from +I to -I, a change of 2I, so
     ESR = IR-drop / (2I) (`current_reverses=True`). When the discharge starts from rest
     (open circuit or a hold with no current) the change is I and ESR = IR-drop / I.
-    State which applies in any report: the two differ by a factor of 2.
+    State which applies in any report: the two differ by a factor of 2. The default is the
+    usual charge -> discharge case (Stoller & Ruoff 2010), as in the GCD tab.
     """
-    if current_a <= 0:
+    if not (np.isfinite(current_a) and current_a > 0):
         raise ValueError("current_a must be positive")
+    if not (np.isfinite(ir_drop_v) and ir_drop_v >= 0):
+        raise ValueError(f"IR drop must be a non-negative voltage step; got {ir_drop_v:g} V "
+                         "(no step found, or the segment is not a discharge)")
     return ir_drop_v / (2.0 * current_a if current_reverses else current_a)
 
 

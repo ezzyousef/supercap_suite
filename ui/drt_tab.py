@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt
 
-from core.data_io import load_data_file, list_excel_sheets, find_column, DataLoadError
+from core.data_io import load_data_file, list_excel_sheets, find_column, zim_is_negated, DataLoadError
 from core import eis_analysis as eis
 from core import drt_analysis as drt
 from .widgets import (
@@ -313,8 +313,7 @@ class DrtTab(QWidget):
             self.zre_combo.setCurrentText(zre_guess)
         if zim_guess:
             self.zim_combo.setCurrentText(zim_guess)
-            if zim_guess.lower().startswith("-"):
-                self.zim_sign_combo.setCurrentIndex(0)
+            self.zim_sign_combo.setCurrentIndex(0 if zim_is_negated(zim_guess) else 1)
         if f_guess:
             self.freq_combo.setCurrentText(f_guess)
 

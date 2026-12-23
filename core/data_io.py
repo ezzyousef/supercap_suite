@@ -45,8 +45,10 @@ COLUMN_ALIASES = {
     "ns": ["ns", "sequence"],
     "mode": ["mode"],
     "q_charge": ["q charge/discharge/ma.h", "q charge/discharge/mah", "capacity/ma.h"],
-    "z_re": ["re(z)/ohm", "z_re", "re(z)"],
-    "z_im": ["-im(z)/ohm", "im(z)/ohm", "z_im", "-im(z)"],
+    # CHI (Z'/ohm, Z"/ohm), Parstat/VersaStudio (Zre (ohms), Zim (ohms)) and Powersuite (Zre, Zimg)
+    # write the SIGNED imaginary part; only names starting with "-" hold -Im(Z) (see zim_is_negated).
+    "z_re": ["re(z)/ohm", "z_re", "re(z)", "z'/ohm", "zre (ohms)", "zre", "z'"],
+    "z_im": ["-im(z)/ohm", "im(z)/ohm", "z_im", "-im(z)", 'z"/ohm', "zim (ohms)", "zimg", "zim", 'z"', "z''"],
     "freq": ["freq/hz", "frequency/hz", "freq"],
     # DSC-specific
     "temp_c": ["temperature/c", "temp/c", "t/c", "temperature (c)", "temperature"],
@@ -227,6 +229,11 @@ def _load_csv(path: Path) -> pd.DataFrame:
             continue
         try:
             df = pd.read_csv(io.StringIO(cleaned), sep=sep, engine="python", decimal=dec, index_col=False)
+            if all(_is_number(str(c), dec) for c in df.columns):
+                # Headerless file: the first data row was taken as column names and lost.
+                df = pd.read_csv(io.StringIO(cleaned), sep=sep, engine="python", decimal=dec,
+                                 index_col=False, header=None)
+                df.columns = [f"Column {i + 1}" for i in range(df.shape[1])]
             df = df.dropna(how="all")                  # blank lines and empty logger rows
             if df.shape[1] > 1:
                 if _needs_header_rescan(df):
@@ -475,6 +482,19 @@ def _load_mpt(path: Path) -> pd.DataFrame:
             f"(File > Export as text in EC-Lab)."
         )
 
+    # A header with fewer names than the rows have values (e.g. a dropped 'freq/Hz' name) makes
+    # pandas shift every column by one; refuse rather than return mislabelled numbers.
+    with open(path, "r", encoding="latin-1") as f:
+        lines = [f.readline() for _ in range(n_header + 5)]
+    names = lines[n_header - 1].rstrip("\r\n").rstrip("\t").split("\t")
+    for row in lines[n_header:]:
+        row = row.rstrip("\r\n").rstrip("\t")
+        if row and len(row.split("\t")) != len(names):
+            raise DataLoadError(
+                f"'{path.name}' has {len(names)} column names but its data rows have "
+                f"{len(row.split(chr(9)))} values, so the columns cannot be matched to their names. "
+                "Nothing was loaded; re-export the file from EC-Lab.")
+
     try:
         df = pd.read_csv(path, sep="\t", skiprows=n_header - 1, encoding="latin-1")
     except Exception as e:
@@ -606,6 +626,12 @@ def find_column(df: pd.DataFrame, key: str) -> str | None:
             if alias in lc:
                 return orig
     return None
+
+
+def zim_is_negated(column_name: str) -> bool:
+    """True when an imaginary-impedance column holds -Im(Z) (EC-Lab '-Im(Z)/Ohm'), False when it
+    holds the signed Im(Z) (CHI Z", Parstat Zim, Powersuite Zimg, 'Im(Z)/Ohm')."""
+    return str(column_name).strip().startswith("-")
 
 
 def validate_columns(df: pd.DataFrame, required: list[str]) -> list[str]:

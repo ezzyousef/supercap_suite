@@ -134,8 +134,14 @@ def classify_water_types(mass_water_g: float, mass_dry_g: float,
     if heat_of_fusion_j_per_g <= 0:
         raise ValueError("heat_of_fusion_j_per_g must be positive")
 
+    if mass_water_g < 0 or melting_peak_area_j < 0 or symmetric_peak_area_j < 0:
+        raise ValueError("Water mass and peak areas must be non-negative")
+    if symmetric_peak_area_j > total_peak_area_j:
+        raise ValueError("The sub-zero (freezable bound) area cannot exceed the total peak area")
     w_t = mass_water_g / mass_dry_g
     w_f = melting_peak_area_j / (heat_of_fusion_j_per_g * mass_dry_g)
+    # W_f > W_t (negative W_nb) is physically impossible but is returned, not refused: the DSC
+    # tab shows it with a warning so the user sees which input is off.
     w_nb = w_t - w_f
     w_fb = w_f * (symmetric_peak_area_j / total_peak_area_j)
     w_b = w_nb + w_fb
@@ -183,9 +189,14 @@ def integrate_dsc_peak(time_s: np.ndarray, heat_flow_mw: np.ndarray,
             raise ValueError("baseline_mw must match heat_flow_mw length")
         signal = heat_flow_mw - baseline_mw
 
+    # Integrate the SIGNED signal and report its magnitude: |integral of noise| averages out,
+    # whereas integrating |signal| rectifies it (+1 % area at 0.5 % noise, +5 % at 2 %).
+    # A peak is one-signed (endo- or exothermic), so this is its area; time is sorted so a
+    # reversed axis gives the same result.
+    order = np.argsort(time_s, kind="stable")
     trapz_fn = getattr(np, "trapezoid", None) or np.trapz
-    area_mj = trapz_fn(np.abs(signal), time_s)  # mW * s = mJ
-    return float(area_mj) / 1000.0  # -> J
+    area_mj = trapz_fn(signal[order], time_s[order])  # mW * s = mJ
+    return abs(float(area_mj)) / 1000.0  # -> J
 
 
 def linear_baseline(time_s: np.ndarray, heat_flow_mw: np.ndarray,

@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased (validation/reference-data)
+
+Checked against downloaded reference data (CHI, Parstat, Powersuite and BioLogic files, published GCD/CV/Trasatti datasets) and a known-answer test suite of about 840 seeded cases. See `tests/test_online_reference_data.py` and `tests/test_known_truth_sweep.py`.
+
+### Fixed (results change)
+- **GCD with voltage noise:** ΔV was max(v) − min(v), inflated by about 3σ at each end, so capacitance was biased low; the integral form referenced min(v), about 3σ low, which biased it high (about +12 % at 2 % noise). Start and end voltages now come from short local fits, and a linear discharge uses the least-squares slope when it agrees with the chord.
+- **IR step:**
+  - The steep, continuous start of a pseudocapacitive discharge was cut off as an IR step, skewing capacitance, energy and power by 2–16 %. A step must now be a jump, and nearly instantaneous.
+  - A repeated first timestamp no longer turns off IR-step exclusion.
+- **ESR:** `esr_from_ir_drop` now defaults to the charge→discharge convention (ΔV/2I), as the GCD tab already did.
+- **Stacked CV cycles:** N cycles gave N × the capacitance. The loop area is now divided by the number of closed cycles, and the tab's warning says the result is an average. A one-direction sweep is refused.
+- **Cycling stability with noise:** noise maxima on a ramp split half-cycles, and turns were placed at the noisiest sample. Coulombic efficiency (a time ratio) was off by up to about 10 % at 2 % noise. Turning points now need 8σ prominence and are refined by a two-piece line fit that allows an IR jump; error is now under 2.5 %.
+- **DSC peak area:** the absolute value of the signal was integrated, so noise inflated the area by up to 5 %; the signed signal is integrated now.
+
+### Files
+- A headerless numeric CSV kept its first data row as column names; it now loads all rows.
+- A BioLogic `.mpt` whose header has fewer names than its data rows is refused instead of shifting columns.
+- The Im(Z) sign is read from each column name (CHI, Parstat and Powersuite store the signed Im(Z)). This also applies in batch import.
+
+### Clear errors instead of wrong numbers
+- **CV:** NaN or inf current or voltage, NaN scan rate, and b-value fits with fewer than two distinct scan rates.
+- **GCD:** I = 0, NaN in the segment, and a negative IR drop (ESR shows n/a).
+- **EIS:** positive Z″ at the frequency used for C (a sign mix-up or inductive data).
+- **Dunn and Trasatti:** repeated or zero scan rates.
+- **Units:** an unknown unit category.
+
 ## 2.3.0 (2026-11-15, upgrade/03-supercap)
 
 ### Fixed
