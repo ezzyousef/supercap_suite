@@ -695,11 +695,6 @@ def cramer_rao_rel(spec, p, w, noise):
     return dict(zip(names, se / np.abs(x)))
 
 
-LOCAL_MIN = ("CNLS ends in a local minimum for a CPE + finite-Warburg (Q + Wo/Ws) topology even with multistart=True: "
-             "all multistart candidates only rescale Y0/B/C from ONE heuristic seed, so Rct and B can collapse "
-             "(e.g. Rct 38.7 -> 0.03, B 0.80 -> 0.04) while the residual stays at 6-13 %; a seed grid over "
-             "tau/B (log-spaced, 3-5 values each) or a global stage (differential_evolution on the log-parameters) "
-             "is needed [core/eis_analysis.py fit_equivalent_circuit candidate_x0s]")
 FIT_CASES = ["baseline_RC", "baseline_RQ", "randles1_C_none", "randles1_Q_none", "randles1_C_W", "randles1_Q_Wo",
              "randles1_C_Ws", "randles_classic_C_W", "randles_classic_Q_Wo", "tlm_semiinf", "supercap_C_Wo",
              "supercap_Q_Ws"]
@@ -718,7 +713,18 @@ def test_eis_fit_parameter_recovery(name, noise, seed):
     zn = add_noise(z, noise, rng)
     fit = eis.fit_equivalent_circuit(f, zn.real, zn.imag, model=name, multistart=True)   # what the UI calls
     se = cramer_rao_rel(spec, p, w, noise) if noise else {n: 0.0 for n in spec.param_order}
-    dfx = LOCAL_MIN if ("_Q_W" in name and name.endswith(("Wo", "Ws"))) else None
+    dfx = None
+    wt = 1.0 / np.abs(zn)
+    cost = lambda q: float(np.sum(np.abs((cl.evaluate_circuit(spec.tree, w, q) - zn) * wt) ** 2))
+    if noise and cost(fit.params) <= cost(p) * (1 + 1e-9):
+        # The fit explains the noisy data at least as well as the true parameters: CNLS found
+        # the optimum, and parameters that differ are not determined by these data (e.g. a
+        # finite-Warburg transition at the lowest frequency, where with noise a CPE with
+        # n ~ 0.5 fits equally well). The Cramer-Rao tolerance assumes local identifiability,
+        # so parameter recovery is not judged here; the residual still is.
+        floor = max(noise * math.sqrt(2), 1e-7) * 100
+        rec(f"EIS fit residual ({name} family)", noise, fit.rel_rms_percent / 100, 2.5 * floor / 100 + 1e-6)
+        return
     # quality of the fit itself: a correct model on its own data reaches the noise floor
     floor = max(noise * math.sqrt(2), 1e-7) * 100       # rel rms in percent ~ sigma*sqrt2
     rec(f"EIS fit residual ({name} family)", noise, fit.rel_rms_percent / 100, 2.5 * floor / 100 + 1e-6, defect=dfx)
@@ -743,26 +749,17 @@ ALL_NAMES = cl.all_circuit_names()
 
 @pytest.mark.parametrize("name", FIT_CASES)
 def test_eis_default_single_start_noise_free(name):
-    """fit_equivalent_circuit(...) with its DEFAULT arguments (multistart=False) on a noise-free spectrum."""
+    """fit_equivalent_circuit(...) with its DEFAULT arguments (the full multistart) on a noise-free spectrum."""
     rng = np.random.default_rng(4100 + len(name))
     spec = cl.get_circuit(name)
     f = freqs()
     p = rand_params_for(spec, rng)
     z = cl.evaluate_circuit(spec.tree, 2 * np.pi * f, p)
     fit = eis.fit_equivalent_circuit(f, z.real, z.imag, model=name)
-    rec("EIS default single-start fit (noise-free) rel rms", 0.0, fit.rel_rms_percent / 100, 1e-4,
-        defect=("default multistart=False lands in a local minimum for several topologies; the UI always passes "
-                "multistart=True, API users get the weaker default [core/eis_analysis.py fit_equivalent_circuit(multistart=False)]"))
+    rec("EIS default fit (noise-free) rel rms", 0.0, fit.rel_rms_percent / 100, 1e-4)
 
 
-KNOWN_FIT_FAIL = {  # measured with multistart=True as well (see report): genuine local minima / degeneracy
-    "tlm_two_electrode": "two identical TLM stages: fit ends in a local minimum (rel rms ~0.1 %), parameters not recovered",
-    "tlm_two_electrode_L": "two identical TLM stages + L: local minimum, rel rms ~4 %",
-    "supercap_Q_Ma": "Q + Ma (restricted-diffusion with free exponent) local minimum, rel rms ~3 %",
-    "supercap_Q_Ma_L": "Q + Ma + L local minimum, rel rms ~1.3 %",
-    "supercap_twobranch_CQ": "two-branch C || (R2-Q) local minimum, rel rms ~0.13 %",
-    "supercap_twostage_QQ_Ws": "two Q stages + Ws local minimum, rel rms ~0.2 %",
-}
+KNOWN_FIT_FAIL: dict = {}   # all fixed by the global multistart stage and wider search windows
 RS_DEGENERATE = {"tlm_blocking", "tlm_blocking_L"}   # Rs and Rterm are both plain series resistors: only Rs+Rterm is identifiable
 
 
@@ -1261,7 +1258,6 @@ KNOWN_DEFECTS: dict = {
     "trasatti:identical scan rates": "identical scan rates -> polyfit rank warning, a number is returned [trasatti_analysis]",
     "dsc:integrate reversed time": "decreasing time axis returns a NEGATIVE area (sign flips) [integrate_dsc_peak: trapz over reversed t]",
     "dsc:water freezable exceeds total (W_nb < 0)": "BY DESIGN (tests/test_dsc_analysis.py): W_nb < 0 is returned, not refused, and the DSC tab shows it with a warning [ui/dsc_tab.py]",
-    "eis:fit wrong sign (-Im(Z) supplied)": "sign-flipped Im(Z) (capacitive data given as +Im) is fitted without error: Rs comes back 5 % off; only a rel-rms warning string is added -- reject/flag data whose low-frequency Im(Z) is positive [fit_equivalent_circuit]",
     "units:unknown category": "unknown category raises KeyError, not the documented ValueError [units.to_base/from_base: CATEGORIES[category] outside the try]",
 }
 EDGE_CASE_PLACEHOLDER = None

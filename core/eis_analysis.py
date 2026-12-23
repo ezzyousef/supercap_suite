@@ -538,11 +538,22 @@ class EquivalentCircuitFitResult:
         return CIRCUIT_DISPLAY_NAMES.get(self.model, self.model)
 
 
+GLOBAL_STARTS = 24          # Latin-hypercube starts of the multistart global stage
+GLOBAL_SHORT_NFEV = 60      # evaluations per global start before ranking
+GLOBAL_POLISH = 6           # best global starts polished to convergence
+GLOBAL_STARTS_SEED = 20261223
+HOP_STARTS = 8              # basin-hopping perturbations per round
+HOP_DECADES = 1.0           # basin-hopping perturbation range (decades)
+HOP_ROUNDS = 3              # rounds while the best fit keeps improving
+HOP_CENTRES = 3             # distinct minima to hop around
+
+
 def fit_equivalent_circuit(frequency_hz: np.ndarray, z_re_ohm: np.ndarray, z_im_ohm: np.ndarray,
                             model: str = "randles1_Q_none",
                             max_nfev: int | None = None,
-                            multistart: bool = False,
-                            weighting: str = "modulus") -> EquivalentCircuitFitResult:
+                            multistart: bool = True,
+                            weighting: str = "modulus",
+                            global_search: bool = True) -> EquivalentCircuitFitResult:
     """Fit a Nyquist spectrum to one circuit from the core.circuit_library
     preset library via complex nonlinear least squares (scipy.optimize.
     least_squares on the STACKED real+imaginary residuals simultaneously --
@@ -557,18 +568,22 @@ def fit_equivalent_circuit(frequency_hz: np.ndarray, z_re_ohm: np.ndarray, z_im_
     (commonly negative for capacitive systems) -- this function does not
     flip signs for you; check your data's convention first.
 
-    `multistart`: when True, also tries the heuristic guess with its
+    `multistart` (default True): a global search -- 24 Latin-hypercube starts over the
+    whole parameter window, the best 6 polished, then basin hopping around the 3 best
+    distinct minima (seeded, so a fit is reproducible) -- plus the older rescaled seeds.
+    Single-start fits (`multistart=False`) landed in local minima for CPE + finite-Warburg
+    Randles circuits, two-stage transmission lines and two-branch supercapacitor circuits.
+    `global_search=False` keeps only the older, cheaper multistart (auto-fit's shortlist).
+
+    Older multistart part: also tries the heuristic guess with its
     Y0/B/C-kind parameters (CPE admittance, Warburg length, capacitance --
     the parameters most prone to landing an order of magnitude off, since
     several of them can independently produce "capacitive-like" behavior
     toward low frequency and are easily confused for each other from a
     single cold start) scaled by a few different multipliers, and keeps
-    whichever converges to the lowest residual. Off by default (used for
-    single-circuit fits, i.e. the EIS tab's "Fit this circuit" button and
-    auto_fit_equivalent_circuit's final polish of its winner) because it
-    costs several extra fits -- too slow to also apply to auto-fit's ~110
-    -circuit screening pass, which instead approximates multi-start by
-    trying many circuit TOPOLOGIES.
+    whichever converges to the lowest residual. A full multistart fit takes a few
+    seconds, so auto-fit's ~110-circuit screening pass uses `multistart=False` and
+    instead approximates multi-start by trying many circuit TOPOLOGIES.
 
     `weighting`: "modulus" (default) divides each residual by |Z| of the data point, so
     every frequency counts by its RELATIVE error. "unit" is plain unweighted least
@@ -594,6 +609,8 @@ def fit_equivalent_circuit(frequency_hz: np.ndarray, z_re_ohm: np.ndarray, z_im_
         raise ValueError("Need at least 4 frequency points for a stable circuit fit")
     if np.any(f <= 0):
         raise ValueError("frequency_hz must be strictly positive")
+    if not (np.all(np.isfinite(zr)) and np.all(np.isfinite(zi))):
+        raise ValueError("Impedance data contain NaN or infinite values")
 
     try:
         spec = _cl.get_circuit(model)
@@ -603,6 +620,13 @@ def fit_equivalent_circuit(frequency_hz: np.ndarray, z_re_ohm: np.ndarray, z_im_
     omega = 2 * np.pi * f
     param_names = spec.param_order
     param_kinds = spec.param_kinds
+    # Sign check for circuits without an inductor: their Im(Z) is negative at every frequency,
+    # so data that are mostly positive were almost certainly given as -Im(Z).
+    if "L" not in param_kinds.values() and np.mean(zi > 0) > 0.8:
+        raise ValueError(
+            "More than 80 % of the points have a positive imaginary part, which a circuit with "
+            "no inductor cannot produce. The column is most likely -Im(Z): set the Im(Z) sign "
+            "option to 'negate' (or pass the signed Im(Z)) and fit again.")
     x0, bounds_lo, bounds_hi = _cl.initial_guess_and_bounds(spec, f, zr)
     if len(f) * 2 < len(param_names):
         raise ValueError(
@@ -644,6 +668,48 @@ def fit_equivalent_circuit(frequency_hz: np.ndarray, z_re_ohm: np.ndarray, z_im_
         return np.maximum(np.abs(np.asarray(x, dtype=float)), 1e-12)
 
     best_result = None
+    polished = []
+    if multistart and global_search:
+        # Global stage: log-uniform starts over +-2 decades for every scale parameter except
+        # Rs (the high-frequency intercept seeds it reliably) and uniform CPE/Havriliak
+        # exponents. Rescaling only Y0/B/C of one heuristic seed misses basins in which a
+        # resistance or an exponent starts on the wrong side (e.g. Rct collapsing to ~0 with a
+        # finite-Warburg CPE circuit). Each start gets a short fit; the best few are polished.
+        rng = np.random.default_rng(GLOBAL_STARTS_SEED)
+        lo_a, hi_a = np.asarray(bounds_lo, float), np.asarray(bounds_hi, float)
+        x0_a = np.asarray(x0, float)
+        n_s = GLOBAL_STARTS
+        inside_lo, inside_hi = lo_a.copy(), hi_a.copy()     # strictly inside the finite bounds
+        fin_lo, fin_hi = np.isfinite(lo_a), np.isfinite(hi_a)
+        inside_lo[fin_lo] += 1e-9 * np.abs(lo_a[fin_lo])
+        inside_hi[fin_hi] -= 1e-9 * np.abs(hi_a[fin_hi])
+        u = (rng.permuted(np.tile(np.arange(n_s), (len(x0_a), 1)), axis=1).T
+             + rng.random((n_s, len(x0_a)))) / n_s          # Latin hypercube in [0, 1)
+        scored = []
+        for row in u:
+            cand = x0_a.copy()
+            for j, name in enumerate(param_names):
+                kind = param_kinds[name]
+                if name == "Rs":
+                    continue
+                if kind in ("n", "gamma"):
+                    cand[j] = lo_a[j] + (hi_a[j] - lo_a[j]) * (0.35 + 0.65 * row[j])
+                elif np.isfinite(lo_a[j]) and np.isfinite(hi_a[j]) and lo_a[j] < 0:
+                    cand[j] = lo_a[j] + (hi_a[j] - lo_a[j]) * row[j]
+                elif x0_a[j] > 0:
+                    decades = 3.0 if kind == "R" else 2.0
+                    cand[j] = x0_a[j] * 10.0 ** (decades * (2.0 * row[j] - 1.0))
+            cand = np.clip(cand, inside_lo, inside_hi)
+            try:
+                r = least_squares(residuals, cand, bounds=(bounds_lo, bounds_hi),
+                                  max_nfev=GLOBAL_SHORT_NFEV, x_scale=x_scale_for(cand))
+            except (ValueError, FloatingPointError):
+                continue
+            if np.all(np.isfinite(r.fun)):
+                scored.append((float(np.sum(r.fun ** 2)), list(r.x)))
+        scored.sort(key=lambda item: item[0])
+        candidate_x0s.extend(x for _, x in scored[:GLOBAL_POLISH])
+
     for candidate in candidate_x0s:
         starts = [candidate]
         if weighting != "unit":
@@ -656,8 +722,61 @@ def fit_equivalent_circuit(frequency_hz: np.ndarray, z_re_ohm: np.ndarray, z_im_
         for start in starts:
             r = least_squares(residuals, start, bounds=(bounds_lo, bounds_hi), max_nfev=max_nfev,
                               x_scale=x_scale_for(start))
+            polished.append(r)
             if best_result is None or float(np.sum(r.fun ** 2)) < float(np.sum(best_result.fun ** 2)):
                 best_result = r
+    if multistart and global_search:
+        # Hop around the few best DISTINCT minima, not only the best: the lowest minimum found
+        # so far is sometimes the wrong basin (one RQ stage standing in for the Warburg) while
+        # the right one lies next to the runner-up.
+        distinct = []
+        for r in sorted(polished, key=lambda q: float(np.sum(q.fun ** 2))):
+            c = float(np.sum(r.fun ** 2))
+            if all(abs(c - float(np.sum(d.fun ** 2))) > 1e-3 * max(c, 1e-300) for d in distinct):
+                distinct.append(r)
+            if len(distinct) == HOP_CENTRES:
+                break
+    else:
+        distinct = []
+    best_cost = float(np.sum(best_result.fun ** 2))
+    for seed_result in distinct:
+        # Basin hopping around this minimum: perturb every free parameter except Rs by up to
+        # +-HOP_DECADES (exponents by +-0.15), short fits, polish the best two; repeat while it
+        # improves. Escapes nearby minima in which two similar stages share the work wrongly.
+        local_best, local_cost = seed_result, float(np.sum(seed_result.fun ** 2))
+        for _round in range(HOP_ROUNDS):
+            centre = np.asarray(local_best.x, float)
+            hops = []
+            for _ in range(HOP_STARTS):
+                cand = centre.copy()
+                for j, name in enumerate(param_names):
+                    kind = param_kinds[name]
+                    if name == "Rs":
+                        continue
+                    if kind in ("n", "gamma"):
+                        cand[j] = centre[j] + rng.uniform(-0.15, 0.15)
+                    elif centre[j] > 0:
+                        cand[j] = centre[j] * 10.0 ** rng.uniform(-HOP_DECADES, HOP_DECADES)
+                cand = np.clip(cand, inside_lo, inside_hi)
+                try:
+                    r = least_squares(residuals, cand, bounds=(bounds_lo, bounds_hi),
+                                      max_nfev=GLOBAL_SHORT_NFEV, x_scale=x_scale_for(cand))
+                except (ValueError, FloatingPointError):
+                    continue
+                if np.all(np.isfinite(r.fun)):
+                    hops.append((float(np.sum(r.fun ** 2)), r.x))
+            hops.sort(key=lambda item: item[0])
+            improved = False
+            for _, xh in hops[:2]:
+                r = least_squares(residuals, xh, bounds=(bounds_lo, bounds_hi), max_nfev=max_nfev,
+                                  x_scale=x_scale_for(xh))
+                cost = float(np.sum(r.fun ** 2))
+                if cost < local_cost * (1.0 - 1e-6):
+                    local_best, local_cost, improved = r, cost, True
+            if not improved:
+                break
+        if local_cost < best_cost:
+            best_result, best_cost = local_best, local_cost
     result = best_result
     # Interchangeable stages come back in either order; fix their labels (fastest first).
     perm = _cl.stage_permutation(spec, result.x)
@@ -853,7 +972,7 @@ def auto_fit_equivalent_circuit(
     for i, m in enumerate(candidates):
         try:
             r = fit_equivalent_circuit(frequency_hz, z_re_ohm, z_im_ohm, model=m,
-                                        max_nfev=screening_max_nfev)
+                                        max_nfev=screening_max_nfev, multistart=False)
             attempts.append((m, r, None))
         except (ValueError, ImportError, RuntimeError) as e:
             attempts.append((m, None, str(e)))
@@ -888,7 +1007,8 @@ def auto_fit_equivalent_circuit(
     refit = {}
     for m, r in shortlist:
         try:
-            refit[m] = fit_equivalent_circuit(frequency_hz, z_re_ohm, z_im_ohm, model=m, multistart=True)
+            refit[m] = fit_equivalent_circuit(frequency_hz, z_re_ohm, z_im_ohm, model=m, multistart=True,
+                                              global_search=False)
         except (ValueError, RuntimeError):
             refit[m] = r  # keep the screening result if the refit itself fails
 

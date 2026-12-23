@@ -499,6 +499,21 @@ def initial_guess_and_bounds(spec: CircuitSpec, frequency_hz: np.ndarray,
     # for whatever frequency range a given spectrum happened to use).
     tau_guess = 1.0 / omega_mid
 
+    # Search windows that cover every value that can still shape the MEASURED window, not
+    # only a band around the heuristic seed: a time constant matters between ~1e-2/w_max and
+    # ~1e2/w_min, and an admittance from the impedance range (widened 1e3 each way) over the
+    # measured frequencies and any exponent 0.3-1. Seed-centred bounds alone excluded true
+    # values when the high-frequency span was tiny (two-branch supercapacitor) or a
+    # diffusion time lay beyond the lowest frequency.
+    w_lo, w_hi = float(np.min(omega_data)), float(np.max(omega_data))
+    zre_abs = np.abs(np.asarray(z_re_ohm, dtype=float))
+    z_top = max(float(np.max(zre_abs)), 1e-9) * 1e3
+    z_bot = max(float(np.min(zre_abs[zre_abs > 0])) if np.any(zre_abs > 0) else 1e-9,
+                1e-9 * z_top) * 1e-3
+    tau_win = (1e-2 / w_hi, 1e2 / w_lo)
+    b_win = (np.sqrt(tau_win[0]), np.sqrt(tau_win[1]))
+    y0_win = (1.0 / (z_top * max(w_hi, w_hi ** 0.3)), 1.0 / (z_bot * min(w_lo, w_lo ** 0.3)))
+
     param_kinds = spec.param_kinds
     x0, lo, hi = [], [], []
     for name in spec.param_order:
@@ -525,16 +540,16 @@ def initial_guess_and_bounds(spec: CircuitSpec, frequency_hz: np.ndarray,
             hi.append(np.inf)
         elif kind == "Y0":
             x0.append(y0_guess)
-            lo.append(y0_guess * 1e-4)
-            hi.append(y0_guess * 1e4)
+            lo.append(min(y0_guess * 1e-4, y0_win[0]))
+            hi.append(max(y0_guess * 1e4, y0_win[1]))
         elif kind == "B":
             x0.append(b_guess)
-            lo.append(b_guess * 1e-3)
-            hi.append(b_guess * 1e3)
+            lo.append(min(b_guess * 1e-3, b_win[0]))
+            hi.append(max(b_guess * 1e3, b_win[1]))
         elif kind == "tau":
             x0.append(tau_guess)
-            lo.append(tau_guess * 1e-3)
-            hi.append(tau_guess * 1e3)
+            lo.append(min(tau_guess * 1e-3, tau_win[0]))
+            hi.append(max(tau_guess * 1e3, tau_win[1]))
         elif kind == "C":
             _, low, high = _GUESS_DEFAULTS[kind]
             # c_guess can blow past these FIXED bounds for a circuit with
