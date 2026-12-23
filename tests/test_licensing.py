@@ -12,7 +12,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from core import licensing  # noqa: E402
 from labkit.licence import DEVICE_RE, LicenceError, LicenceStore  # noqa: E402
 
-LABKIT_SRC = Path(r"E:\Lab Apps\labkit")
+_LABKIT_CANDIDATES = [Path(p) for p in (os.environ.get("LABKIT_SRC", ""),
+                                        r"E:\Lab Apps\Shared Libraries\labkit",
+                                        r"E:\Lab Apps\labkit") if p]
+LABKIT_SRC = next((p for p in _LABKIT_CANDIDATES if (p / "labkit_issuer" / "issuer.py").is_file()),
+                  _LABKIT_CANDIDATES[-1])
 
 
 @pytest.fixture

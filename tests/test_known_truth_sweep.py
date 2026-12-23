@@ -308,19 +308,9 @@ def test_gcd_linear_capacitance_and_ir_exclusion(noise, seed):
     slope = g["cur"] / g["c"]
     tol = 4.5 * slope_se_rel(g["sig"], g["t"][1:], slope) + 1e-9
     out = gcd.capacitance_gcd_auto(g["t"], g["v"], g["cur"], g["m"])
-    note = ("capacitance_gcd_auto takes dV = max(v)-min(v) and dt = t[-1]-t[0] from the raw end points, "
-            "so voltage noise inflates dV by ~ +-3 sigma at each end (and the IR-step detector needs "
-            "a step > 5x the noisy median slope): C is biased low; a straight-line fit of V(t) "
-            "(C = I/|slope|) is unbiased [core/gcd_analysis.py:capacitance_gcd_auto dv = max-min]")
-    rec("GCD C (auto, linear discharge)", noise, rel(out["capacitance_f_per_g"], g["cs"]), tol,
-        defect=(note if noise else
-                "IR step smaller than ~1-2 % of the window is below the 5x-slope threshold of ir_drop_end_index "
-                "(index 0), so it stays inside dV and C is low by about the step fraction") if (noise or g["f_ir"] <= 0.01) else None)
+    rec("GCD C (auto, linear discharge)", noise, rel(out["capacitance_f_per_g"], g["cs"]), tol)
     rec("GCD IR drop excluded V", noise, abs(out["ir_drop_excluded_v"] - (g["vmax"] - g["dv_cap"])),
-        4.5 * g["sig"] * 2 + 3 * g["dv_cap"] / g["n"] + 1e-9,
-        defect=("IR step smaller than 5x the typical per-sample slope is not detected (index 0 returned), "
-                "so the step stays inside dV and C is low by about f_ir; threshold factor=5 in "
-                "ir_drop_end_index" if g["f_ir"] < 0.02 or noise else None))
+        4.5 * g["sig"] * 2 + 3 * g["dv_cap"] / g["n"] + 1e-9)
 
 
 @pytest.mark.parametrize("f_ir", [0.0, 0.0005, 0.002, 0.005, 0.01, 0.03, 0.1, 0.3])
@@ -329,10 +319,7 @@ def test_gcd_ir_fraction_sweep_noise_free(f_ir, seed):
     rng = np.random.default_rng(2100 + seed)
     g = gcd_linear(rng, 0.0, f_ir=f_ir)
     out = gcd.capacitance_gcd_auto(g["t"], g["v"], g["cur"], g["m"])
-    rec("GCD C vs IR-drop fraction (noise-free)", 0.0, rel(out["capacitance_f_per_g"], g["cs"]), 1e-9,
-        defect=("small IR step (<~1-2 % of window) is below the 5x-slope detection threshold of "
-                "ir_drop_end_index, so it is left in dV: C biased low by ~ the step fraction"
-                if f_ir and f_ir <= 0.01 else None))
+    rec("GCD C vs IR-drop fraction (noise-free)", 0.0, rel(out["capacitance_f_per_g"], g["cs"]), 1e-9)
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -351,6 +338,17 @@ def test_gcd_esr_conventions(seed):
         defect=("esr_from_ir_drop defaults to current_reverses=False (dV/I) although the IR step of a "
                 "charge->discharge trace is 2IR; the default overstates ESR by exactly 2x "
                 "[core/gcd_analysis.py esr_from_ir_drop(..., current_reverses=False)]"))
+
+
+def end_voltage_sd(n, sig):
+    """Standard deviation of the end voltage that gcd.end_voltages estimates from n points
+    with noise sig: a polynomial fit (cubic from 16 points) over 20 % of the trace (5-200
+    points), extrapolated to the end time; sig * sqrt(leverage at the end point)."""
+    m = int(min(max(5, round(0.2 * n)), 200))
+    deg = 3 if m >= 16 else 2
+    x = np.vander(np.linspace(0.0, 1.0, m), deg + 1)
+    x0 = np.zeros(deg + 1); x0[-1] = 1.0
+    return sig * math.sqrt(float(x0 @ np.linalg.solve(x.T @ x, x0)))
 
 
 def nonlinear_discharge(rng, noise, f_ir=None):
@@ -396,23 +394,26 @@ def test_gcd_nonlinear_integral(noise, seed):
     ti, vi = t[k:] - t[k], v[k:]
     # integral form called directly on the post-step window with the true window
     got = gcd.capacitance_gcd_integral(ti, vi, g["cur"], g["m"], voltage_window_v=g["dv"])
-    tol = 2e-3 if not noise else 4.5 * 2 * g["sig"] / (g["dv"] * math.sqrt(g["n"])) + 2e-3
-    rec("GCD integral C (non-linear discharge)", noise, rel(got, g["c_int"]), tol,
-        defect=("LIMIT, not a bug: the integral is referenced to the end-of-discharge voltage, now from a "
-                "local quadratic fit (end_voltages) instead of min(v) (which was ~3 sigma low and biased C "
-                "by ~+6 sigma/dV, ~12 % at 2 % noise). The fit still carries ~0.4-0.8 sigma of noise, i.e. "
-                "~1-2 % of C at 2 % noise; this tolerance assumes the level is known to ~sigma/sqrt(n), "
-                "which no end-of-trace estimate can reach without a model of the whole curve"))
+    # The integral is referenced to the end-of-discharge voltage, which the code estimates by a
+    # polynomial fit to the end of the trace (end_voltages); its noise propagates into C with
+    # weight T / integral(V - V_end) dt. Truth V_end is 0 here.
+    sd_end = end_voltage_sd(len(vi), g["sig"])
+    w_end = (ti[-1] - ti[0]) / np.trapezoid(np.clip(vi, 0, None), ti)
+    tol = 2e-3 if not noise else 4.5 * math.hypot(2 * g["sig"] / (g["dv"] * math.sqrt(g["n"])),
+                                                    w_end * sd_end) + 2e-3
+    rec("GCD integral C (non-linear discharge)", noise, rel(got, g["c_int"]), tol)
     # automatic choice: with the independent R^2 decide which definition applies
     auto = gcd.capacitance_gcd_auto(t, v, g["cur"], g["m"])
     r2 = np.corrcoef(ti, vi)[0, 1] ** 2
     if abs(r2 - 0.98) > 0.005:
         assert auto["method"].startswith("integral") == (r2 < 0.98), (auto["method"], r2)
         truth = g["c_int"] if r2 < 0.98 else g["c_q"]
-        tol2 = 4e-3 + 3.0 / g["n"] + (4.5 * 2 * g["sig"] / (g["dv"] * math.sqrt(g["n"])) if noise else 0)
+        # auto also estimates the window (start and end voltage) from the data
+        sd_win = math.hypot((w_end + 2 / g["dv"]) * sd_end, 2 / g["dv"] * sd_end)
+        tol2 = 4e-3 + 3.0 / g["n"] + (4.5 * math.hypot(2 * g["sig"] / (g["dv"] * math.sqrt(g["n"])), sd_win)
+                                      if noise else 0)
         rec("GCD auto C (non-linear discharge, matching definition)", noise,
-            rel(auto["capacitance_f_per_g"], truth), tol2,
-            defect="voltage noise biases max/min-based dV and V-min reference (see GCD C (auto, linear))")
+            rel(auto["capacitance_f_per_g"], truth), tol2)
 
 
 @pytest.mark.parametrize("seed", range(12))
@@ -1257,7 +1258,6 @@ KNOWN_DEFECTS: dict = {
     "dunn:voltage-resolved zero scan rate": "scan rate 0 gives NaN k1/k2 arrays inside a normal-looking result object, no ValueError [capacitive_diffusive_split]",
     "trasatti:identical scan rates": "identical scan rates -> polyfit rank warning, a number is returned [trasatti_analysis]",
     "dsc:integrate reversed time": "decreasing time axis returns a NEGATIVE area (sign flips) [integrate_dsc_peak: trapz over reversed t]",
-    "dsc:water freezable exceeds total (W_nb < 0)": "BY DESIGN (tests/test_dsc_analysis.py): W_nb < 0 is returned, not refused, and the DSC tab shows it with a warning [ui/dsc_tab.py]",
     "units:unknown category": "unknown category raises KeyError, not the documented ValueError [units.to_base/from_base: CATEGORIES[category] outside the try]",
 }
 EDGE_CASE_PLACEHOLDER = None
@@ -1499,7 +1499,10 @@ def edge_cases():
     add("dsc:crystallinity reference 0", lambda: dsc.crystallinity_percent(10.0, 0.0), "raises")
     add("dsc:water dry mass 0", lambda: dsc.classify_water_types(1.0, 0.0, 1.0, 0.5, 1.0), "raises")
     add("dsc:water total area 0", lambda: dsc.classify_water_types(1.0, 1.0, 1.0, 0.5, 0.0), "raises")
-    add("dsc:water freezable exceeds total (W_nb < 0)", lambda: dsc.classify_water_types(0.5, 1.0, 400.0, 100.0, 400.0).non_freezable_bound_water, "raises")
+    # By design W_nb < 0 is returned (the DSC tab shows it with a warning naming the inputs to
+    # check), so the expected value is the formula's: W_t - W_f = 0.5 - 400 / 333.55.
+    add("dsc:water freezable exceeds total (W_nb < 0)", lambda: dsc.classify_water_types(0.5, 1.0, 400.0, 100.0, 400.0).non_freezable_bound_water,
+        0.5 - 400.0 / dsc.DEFAULT_HEAT_OF_FUSION_WATER_J_PER_G)
     add("dsc:peak detect flat", lambda: dsc.detect_dsc_peak(tt, np.ones_like(tt)), "raises")
     add("dsc:baseline bad indices", lambda: dsc.linear_baseline(tt, hh, 100, 50), "raises")
     add("dsc:heat flow unknown unit", lambda: dsc.heat_flow_to_mw(hh, "BTU"), "raises")

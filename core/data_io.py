@@ -27,6 +27,7 @@ the same run) before trusting .mpr-derived numbers for a publication.
 """
 from pathlib import Path
 import io
+import numpy as np
 import pandas as pd
 
 
@@ -88,7 +89,18 @@ def load_data_file(path: str, sheet_name=0) -> pd.DataFrame:
             return {name: _maybe_fix_multirow_header_excel(p, name, d) for name, d in df.items()}
         return _maybe_fix_multirow_header_excel(p, sheet_name, df)
 
+    if suffix == ".dta":
+        return _load_gamry_dta(p)
+
+    if suffix == ".z":
+        return _load_zplot(p)
+
+    if suffix == ".par":
+        return _load_versastudio_par(p)
+
     if suffix in (".csv", ".txt"):
+        if _zplot_banner(p):
+            return _load_zplot(p)
         return _load_csv(p)
 
     if suffix == ".mpt":
@@ -101,7 +113,8 @@ def load_data_file(path: str, sheet_name=0) -> pd.DataFrame:
         return _load_pdf(p)
 
     raise DataLoadError(
-        f"Unsupported file type: '{suffix}'. Expected .xlsx, .xls, .csv, .txt, .mpt, .mpr, or .pdf"
+        f"Unsupported file type: '{suffix}'. Expected .xlsx, .xls, .csv, .txt, .mpt, .mpr, .pdf, "
+        f".DTA (Gamry), .z (ZPlot) or .par (VersaStudio)"
     )
 
 
@@ -196,6 +209,156 @@ def _text_encoding(path: Path) -> str:
     except OSError:
         return "utf-8-sig"
     return "utf-16" if head in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+
+
+# --- Impedance exports of other instruments --------------------------------------------------
+# Each reader returns the impedance as freq/Hz, Re(Z)/Ohm and the SIGNED Im(Z)/Ohm (the names
+# COLUMN_ALIASES knows; Im(Z) < 0 for capacitive data), plus the file's other columns.
+EIS_STANDARD_COLUMNS = ("freq/Hz", "Re(Z)/Ohm", "Im(Z)/Ohm")
+
+
+def _read_text_lines(path: Path) -> list[str]:
+    try:
+        raw = path.read_bytes()
+    except OSError as e:
+        raise DataLoadError(f"Could not open '{path.name}': {e.strerror or e}") from e
+    if not raw:
+        raise DataLoadError(f"'{path.name}' is empty.")
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        text = raw.decode("utf-16", errors="replace")
+    else:
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("latin-1")
+    return text.splitlines()
+
+
+def _to_float(tok: str) -> float | None:
+    try:
+        return float(tok)
+    except ValueError:
+        return None
+
+
+def _eis_frame(rows: list[list[float]], names: list[str], freq: str, zre: str, zim: str,
+               path: Path, instrument: str) -> pd.DataFrame:
+    if not rows:
+        raise DataLoadError(f"No impedance data rows found in '{path.name}' ({instrument} export).")
+    df = pd.DataFrame(rows, columns=names)
+    df = df.rename(columns={freq: EIS_STANDARD_COLUMNS[0], zre: EIS_STANDARD_COLUMNS[1],
+                            zim: EIS_STANDARD_COLUMNS[2]})
+    first = list(EIS_STANDARD_COLUMNS)
+    df = df[first + [c for c in df.columns if c not in first]]
+    if not (df[EIS_STANDARD_COLUMNS[0]] > 0).all():
+        raise DataLoadError(f"'{path.name}': frequencies must be positive ({instrument} export).")
+    return df.reset_index(drop=True)
+
+
+def _load_gamry_dta(path: Path) -> pd.DataFrame:
+    """Gamry Framework .DTA: the impedance table follows a 'ZCURVE<TAB>TABLE' line, then a
+    tab-separated name row (Pt, Time, Freq, Zreal, Zimag, ...) and a unit row; rows start with
+    a tab. Zimag is the signed Im(Z)."""
+    lines = _read_text_lines(path)
+    start = next((i for i, ln in enumerate(lines) if ln.strip().split("\t")[:2] == ["ZCURVE", "TABLE"]), None)
+    if start is None:
+        raise DataLoadError(
+            f"'{path.name}' has no ZCURVE table: only Gamry impedance (EIS) .DTA files are supported.")
+    if start + 2 >= len(lines):
+        raise DataLoadError(f"'{path.name}': the ZCURVE table is truncated.")
+    names = [c.strip() for c in lines[start + 1].strip("\r\n").split("\t")[1:]]
+    for need in ("Freq", "Zreal", "Zimag"):
+        if need not in names:
+            raise DataLoadError(f"'{path.name}': the ZCURVE table has no '{need}' column.")
+    rows = []
+    for ln in lines[start + 3:]:
+        if not ln.startswith("\t"):
+            break
+        toks = ln.strip("\r\n").split("\t")[1:]
+        vals = [_to_float(t.strip()) for t in toks[:len(names)]]
+        if len(vals) < len(names):
+            break
+        rows.append([v if v is not None else np.nan for v in vals])
+    df = _eis_frame(rows, names, "Freq", "Zreal", "Zimag", path, "Gamry")
+    return df.dropna(subset=list(EIS_STANDARD_COLUMNS)).reset_index(drop=True)
+
+
+def _zplot_banner(path: Path) -> bool:
+    """True for a Scribner ZPlot / ZView text export ('ZPLOT2 ASCII' or 'Z60W Data File')."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(64)
+    except OSError:
+        return False
+    head = head.decode("utf-8-sig", errors="replace").lstrip('\ufeff"').upper()
+    return head.startswith("ZPLOT2 ASCII") or head.startswith("Z60W DATA FILE")
+
+
+# ZPlot/ZView data columns, in file order (the .z header does not name them).
+_ZPLOT_COLUMNS = ["Freq (Hz)", "Ampl", "Bias", "Time (s)", "Z' (a)", "Z'' (b)", "GD", "Err", "Range"]
+
+
+def _load_zplot(path: Path) -> pd.DataFrame:
+    """Scribner ZPlot .z ('ZPLOT2 ASCII': data after the 'End Comments' line, whitespace
+    separated) and ZView 'Z60W Data File' text (data after the quoted column-name row, comma
+    separated). Columns: Freq, Ampl, Bias, Time, Z'(a), Z''(b), GD, Err, Range; Z'' is the
+    signed Im(Z)."""
+    lines = _read_text_lines(path)
+    first = lines[0].lstrip('\ufeff"').upper() if lines else ""
+    if first.startswith("ZPLOT2 ASCII"):
+        start = next((i + 1 for i, ln in enumerate(lines) if ln.strip().lower() == "end comments"), None)
+        if start is None:
+            raise DataLoadError(f"'{path.name}': no 'End Comments' line before the ZPlot data.")
+        split = str.split
+    elif first.startswith("Z60W DATA FILE"):
+        start = next((i + 1 for i, ln in enumerate(lines) if "freq" in ln.lower() and "z'" in ln.lower()), None)
+        if start is None:
+            raise DataLoadError(f"'{path.name}': no column-name row (Freq, Z', Z'') found.")
+        split = lambda ln: ln.split(",")  # noqa: E731
+    else:
+        raise DataLoadError(f"'{path.name}' is not a ZPlot/ZView export (no ZPLOT2 or Z60W banner).")
+    rows = []
+    for ln in lines[start:]:
+        if not ln.strip():
+            continue
+        vals = [_to_float(t.strip()) for t in split(ln.strip())]
+        if len(vals) < 6 or any(v is None for v in vals[:6]):
+            break
+        vals = (vals + [np.nan] * len(_ZPLOT_COLUMNS))[:len(_ZPLOT_COLUMNS)]
+        rows.append(vals)
+    return _eis_frame(rows, list(_ZPLOT_COLUMNS), "Freq (Hz)", "Z' (a)", "Z'' (b)", path, "ZPlot/ZView")
+
+
+def _load_versastudio_par(path: Path) -> pd.DataFrame:
+    """Princeton Applied Research VersaStudio .par: rows follow a 'Definition=' line naming the
+    comma-separated columns (Frequency(Hz), Z Real, Z Imag, ...) inside a <SegmentN> block.
+    Z Imag is the signed Im(Z) (= Im(E/I) of the file's own E and I columns)."""
+    lines = _read_text_lines(path)
+    rows, names = [], None
+    i = 0
+    while i < len(lines):
+        ln = lines[i].strip()
+        if ln.startswith("Definition=") and "Z Imag" in ln:
+            cand = [c.strip() for c in ln[len("Definition="):].split(",")]
+            if names is not None and cand != names:
+                raise DataLoadError(f"'{path.name}': segments with different columns are not supported.")
+            names = cand
+            i += 1
+            while i < len(lines):
+                toks = [t.strip() for t in lines[i].strip().split(",")]
+                vals = [_to_float(t) for t in toks]
+                if len(vals) < len(names) - 1 or any(v is None for v in vals):
+                    break
+                rows.append((vals + [np.nan] * len(names))[:len(names)])
+                i += 1
+            continue
+        i += 1
+    if names is None:
+        raise DataLoadError(f"'{path.name}' has no impedance segment (no 'Definition=' line with Z Imag).")
+    for need in ("Frequency(Hz)", "Z Real", "Z Imag"):
+        if need not in names:
+            raise DataLoadError(f"'{path.name}': the segment has no '{need}' column.")
+    return _eis_frame(rows, names, "Frequency(Hz)", "Z Real", "Z Imag", path, "VersaStudio")
 
 
 def _load_csv(path: Path) -> pd.DataFrame:

@@ -1,8 +1,22 @@
 # Changelog
 
-## Unreleased (fix/eis-drt)
+## Unreleased
+
+### Added
+- **Impedance files from other instruments** can now be opened in the EIS and DRT tabs:
+  - Gamry `.DTA`, from its ZCURVE table;
+  - Scribner ZPlot `.z` and ZView "Z60W" `.txt`;
+  - Princeton Applied Research VersaStudio `.par`.
+
+  Each loads as frequency, Re(Z) and signed Im(Z), with the file's other columns kept.
 
 ### Fixed (results change)
+- **GCD IR step:** a one-sample IR step is now also found when the first point lies off the curve through the points after it.
+  - The new check catches steps of 0.05–1 % of the window, which the slope-ratio test missed. Those steps stayed in ΔV and made C low by the step fraction.
+  - With noise, the threshold is 4σ of the measured noise.
+- **GCD end voltages:** start and end voltages now come from a cubic fit over 20 % of the trace (up to 200 points). This replaces a quadratic over 5 %, and roughly halves the noise these estimates add to C in the integral method.
+  - The check that falls back to the raw end point now uses the median of the three end points. One outlying point (an undetected IR step) can no longer replace the fit and put the step into ΔV; in one case this had made C 3 % low.
+
 - **Equivalent-circuit fits:** several circuits ended in local minima with residuals of 0.1–13 % on their own noise-free spectra, with parameters off by up to 100×:
   - CPE + finite-Warburg Randles circuits;
   - two-stage transmission lines, with and without L;
