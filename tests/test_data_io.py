@@ -126,9 +126,9 @@ def test_load_pdf_extracts_title_header_units_table(tmp_path):
     preamble as its Excel export should load with the real column names
     and numeric data, not the title row as header."""
     pytest.importorskip("pdfplumber")
-    reportlab_platypus = pytest.importorskip("reportlab.platypus")
-    from reportlab.lib import colors
-    from reportlab.lib.pagesizes import letter
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
 
     path = tmp_path / "dsc_export.pdf"
     data = [
@@ -139,10 +139,16 @@ def test_load_pdf_extracts_title_header_units_table(tmp_path):
         ["-48.01", "5.466", "0.00"],
         ["-48.03", "5.415", "0.01"],
     ]
-    doc = reportlab_platypus.SimpleDocTemplate(str(path), pagesize=letter)
-    table = reportlab_platypus.Table(data)
-    table.setStyle(reportlab_platypus.TableStyle([("GRID", (0, 0), (-1, -1), 0.5, colors.black)]))
-    doc.build([table])
+    # A ruled table with embedded TrueType text, as instrument software writes it.
+    with matplotlib.rc_context({"pdf.fonttype": 42}):
+        fig, ax = plt.subplots(figsize=(8.5, 11))
+        ax.axis("off")
+        table = ax.table(cellText=data, loc="upper center", cellLoc="left")
+        table.auto_set_font_size(False)
+        table.set_fontsize(10)
+        table.scale(1, 1.6)
+        fig.savefig(path)
+        plt.close(fig)
 
     df = load_data_file(str(path))
     assert list(df.columns) == ["Temperature", "Heat Flow (Normalized)", "Time"]
@@ -197,3 +203,51 @@ def test_impedance_column_aliases_and_sign(zre, zim, negated):
     assert find_column(df, "z_re") == zre
     assert find_column(df, "z_im") == zim
     assert zim_is_negated(zim) is negated
+
+
+# --- Other instruments' impedance exports (synthetic files in each format) ---------------------
+
+def _eis_cols(df):
+    from core.data_io import find_column, zim_is_negated
+    cols = [find_column(df, k) for k in ("freq", "z_re", "z_im")]
+    assert None not in cols and not zim_is_negated(cols[2])
+    return df[cols].to_numpy()
+
+
+def test_gamry_dta_zcurve(tmp_path):
+    p = tmp_path / "eis.DTA"
+    p.write_text("EXPLAIN\nTAG\tEISPOT\nOCVCURVE\tTABLE\t1\n\tPt\tT\tVf\n\t#\ts\tV\n\t0\t0.1\t-0.3\n"
+                 "ZCURVE\tTABLE\n\tPt\tTime\tFreq\tZreal\tZimag\tZmod\n\t#\ts\tHz\tohm\tohm\tohm\n"
+                 "\t0\t1\t1000\t10.5\t-2.25\t10.74\n\t1\t3\t100\t12\t-8\t14.42\n"
+                 "EXPERIMENTABORTED\tTOGGLE\tF\n", encoding="latin-1")
+    z = _eis_cols(load_data_file(str(p)))
+    assert z.tolist() == [[1000, 10.5, -2.25], [100, 12, -8]]
+
+
+def test_gamry_dta_without_impedance_is_refused(tmp_path):
+    from core.data_io import DataLoadError
+    p = tmp_path / "cv.DTA"
+    p.write_text("EXPLAIN\nTAG\tCV\nCURVE\tTABLE\n\tPt\tT\tVf\tIm\n\t#\ts\tV\tA\n\t0\t0\t0.1\t1e-6\n")
+    with pytest.raises(DataLoadError, match="ZCURVE"):
+        load_data_file(str(p))
+
+
+def test_zplot_z_and_zview_txt(tmp_path):
+    z = tmp_path / "run.z"
+    z.write_text("ZPLOT2 ASCII\n  Measured Data, ZPlot: 3.2c\nBegin Comments\nEnd Comments\n"
+                 "1.0E+03\t1.0E-02\t0\t2.0\t5.0E+01\t-1.5E+01\t0\t0\t3\n"
+                 "1.0E+02\t1.0E-02\t0\t4.0\t6.0E+01\t-3.0E+01\t0\t0\t3\n")
+    assert _eis_cols(load_data_file(str(z))).tolist() == [[1000, 50, -15], [100, 60, -30]]
+    t = tmp_path / "run.txt"
+    t.write_text('\ufeff"Z60W Data File: Version 1.1"\n""\n0,2,0,1,0.1,10000\n2\n'
+                 '"  Freq (Hz)    Ampl     Bias   Time(Sec)   Z\'(a)    Z\'\'(b)    GD   Err   Range"\n'
+                 "1000,0,0,0,0.5,-0.25,0,0,0\n10,0,0,0,0.75,-1.5,0,0,0\n", encoding="utf-8")
+    assert _eis_cols(load_data_file(str(t))).tolist() == [[1000, 0.5, -0.25], [10, 0.75, -1.5]]
+
+
+def test_versastudio_par(tmp_path):
+    p = tmp_path / "run.par"
+    p.write_text("<Application>\nName=VersaStudio\n</Application>\n<Segment1>\nType=2\n"
+                 "Definition=Segment #, Point #, Frequency(Hz), Z Real, Z Imag, 0\n"
+                 "0,0,100000,55.3,4.5,0\n0,1,10,139.7,-141.3,0\n</Segment1>\n")
+    assert _eis_cols(load_data_file(str(p))).tolist() == [[100000, 55.3, 4.5], [10, 139.7, -141.3]]

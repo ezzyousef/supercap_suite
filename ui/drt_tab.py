@@ -257,7 +257,7 @@ class DrtTab(QWidget):
     def on_open_file(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "Open EIS data file", "",
-            "Data files (*.xlsx *.xls *.csv *.txt *.mpt *.mpr);;All files (*)"
+            "Data files (*.xlsx *.xls *.csv *.txt *.mpt *.mpr *.DTA *.z *.par);;All files (*)"
         )
         if not path:
             return

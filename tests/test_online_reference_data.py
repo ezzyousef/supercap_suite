@@ -293,14 +293,24 @@ def test_reader_parstat_columns_recognised():
     assert not data_io.zim_is_negated("Zim (ohms)")
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "SOFTWARE/FEATURE GAP core/data_io.py:98-100: Gamry .DTA, Autolab 'Z60W' .txt, ZPlot .z and VersaStudio .par exports "
-    "are rejected (.DTA/.z/.par: unsupported extension; Autolab txt: 'could not parse'). Only matters if those instruments "
-    "must be read directly; README does not claim them."))
-def test_reader_gamry_dta_autolab_zplot_supported():
+@pytest.mark.parametrize("fn, n, first, last", [
+    ("exampleDataGamry.DTA", 72, (200015.6, 825.8584, -1367.239), (0.0158898, 17007.49, -6635.557)),
+    ("exampleDataAutolab.txt", 41, (10000.0, 0.013785863964281, 0.007191946305823), (0.1, 0.0345697771923854, -0.00390292888845954)),
+    ("exampleDataZPlot.z", 21, (300000.0, 147.77, -11.335), (3000.0, 613.68, -137.13)),
+    ("exampleDataVersaStudio.par", 61, (100000.0, 55.31571, 4.575431), (0.02154435, 1516.313, -122.8279)),
+])
+def test_reader_gamry_dta_autolab_zplot_supported(fn, n, first, last):
+    """FIXED (was strict xfail): Gamry .DTA (ZCURVE table), ZView 'Z60W' .txt, ZPlot .z and VersaStudio .par
+    exports load with freq / Re(Z) / SIGNED Im(Z) columns. Expected values are the files' own first and last rows
+    (row counts: Gamry Pt 0-71, Z60W header '41')."""
     _need(IMP)
-    for fn in ("exampleDataGamry.DTA", "exampleDataAutolab.txt", "exampleDataZPlot.z", "exampleDataVersaStudio.par"):
-        data_io.load_data_file(str(IMP / fn))
+    df = data_io.load_data_file(str(IMP / fn))
+    assert len(df) == n
+    cols = [data_io.find_column(df, k) for k in ("freq", "z_re", "z_im")]
+    assert None not in cols
+    assert not data_io.zim_is_negated(cols[2])
+    assert tuple(df[cols].iloc[0]) == pytest.approx(first)
+    assert tuple(df[cols].iloc[-1]) == pytest.approx(last)
 
 
 # --------------------------------------------------------------------------------------------------

@@ -310,10 +310,12 @@ def volumetric_capacitance_gcd_normal(current_a: float, discharge_time_s: float,
     return c_total / volume_cm3
 
 
-def end_voltages(t_s: np.ndarray, v_v: np.ndarray, fraction: float = 0.05,
-                 min_points: int = 5, max_points: int = 50) -> tuple[float, float]:
-    """Start and end voltage of a discharge segment, each from a quadratic least-squares fit
-    to the first/last few points (5 % of the segment, 5-50 points) evaluated at the end time.
+def end_voltages(t_s: np.ndarray, v_v: np.ndarray, fraction: float = 0.2,
+                 min_points: int = 5, max_points: int = 200) -> tuple[float, float]:
+    """Start and end voltage of a discharge segment, each from a least-squares polynomial fit
+    to the first/last points (20 % of the segment, 5-200 points; cubic from 16 points,
+    quadratic below) evaluated at the end time. The wider cubic window halves the noise of
+    the end estimate compared with a 5 % quadratic, at no cost in bias on smooth curves.
 
     The raw end points (or max(v) - min(v)) carry the full voltage noise and, through the
     max/min, a bias of about +3 sigma at each end; the local fit removes the bias and most of
@@ -333,13 +335,21 @@ def end_voltages(t_s: np.ndarray, v_v: np.ndarray, fraction: float = 0.05,
         span = np.max(np.abs(u))
         if not np.isfinite(span) or span <= 0:
             return raw
-        fit = float(np.polyval(np.polyfit(u / span, vv, 2), 0.0))
-        # Keep the fit only where it differs from the raw point by no more than the noise: a
-        # curve that bends sharply at the end (a battery-like sqrt drop) is not quadratic over
-        # the fit window, and there the raw point is the unbiased choice.
-        return fit if abs(fit - raw) <= 3.0 * sigma else raw
+        deg = 3 if len(vv) >= 16 else 2
+        coef = np.polyfit(u / span, vv, deg)
+        fit = float(np.polyval(coef, 0.0))
+        # Keep the fit only where it follows the data at the end: a curve that bends sharply
+        # there (a battery-like sqrt drop) is not polynomial over the fit window, and there the
+        # raw point is the unbiased choice. The check uses the median of the three end points
+        # against the fit at the middle one, so that one outlying point (an undetected IR
+        # step, a spike) cannot replace the fit by itself.
+        idx = np.argsort(np.abs(u))[:3]
+        mid = idx[np.argsort(np.abs(u[idx]))[1]]
+        follow = abs(float(np.polyval(coef, u[mid] / span)) - float(np.median(vv[idx])))
+        return fit if follow <= 3.0 * sigma else raw
 
-    return at_end(t[:m], v[:m], t[0], float(v[0])), at_end(t[-m:], v[-m:], t[-1], float(v[-1]))
+    return (at_end(t[:m], v[:m], t[0], float(v[0])),
+            at_end(t[-m:], v[-m:], t[-1], float(v[-1])))
 
 
 def voltage_noise_sigma(v_v: np.ndarray) -> float:
@@ -472,7 +482,54 @@ def ir_drop_end_index(t_s: np.ndarray, v_v: np.ndarray, factor: float = 5.0,
     while (k < limit and not np.isnan(slope[k]) and slope[k] > factor * typical
            and (k == 0 or t_s[k] <= t_limit) and _is_jump(slope, k, jump_factor)):
         k += 1
+    if k == 0 and _first_point_is_step(t_s, v_v, typical):
+        k = 1
     return k
+
+
+STEP_NOISE_SIGMAS = 4.0
+STEP_MIN_SAMPLE_FRACTION = 0.25
+
+
+def _first_point_is_step(t_s, v_v, typical_slope):
+    """True if the first point lies off the curve through the points after it by more than
+    the noise allows: a one-sample IR step too small for the slope-ratio test (a step of
+    0.1-1 % of the window is only a fraction of one sample's voltage change, and with noise
+    the per-interval slopes scatter too much for a ratio test).
+
+    The curve is a quadratic fitted to the next points and extrapolated to t[0]. The first
+    point is a step when it lies on the far side of that curve (above it for a falling
+    trace) by more than STEP_NOISE_SIGMAS times the noise of the difference, and by more
+    than STEP_MIN_SAMPLE_FRACTION of one typical sample's change (the floor for noise-free
+    data, where a smooth but steep start still extrapolates to within a small part of a
+    sample)."""
+    n = len(v_v)
+    m = int(min(max(8, n // 50), 40))
+    if n < m + 4 or not (t_s[1] > t_s[0]):
+        return False
+    tt, vv = t_s[1:m + 1], v_v[1:m + 1]
+    if np.any(np.diff(tt) <= 0):
+        return False
+    span = tt[-1] - t_s[0]
+    u = (tt - t_s[0]) / span
+    coef = np.polyfit(u, vv, 2)
+    pred = float(np.polyval(coef, 0.0))
+    trend = float(np.sign(vv[0] - vv[-1]))          # +1 for a falling (discharge) trace
+    excess = trend * (float(v_v[0]) - pred)
+    if not np.isfinite(excess) or excess <= 0:
+        return False
+    # standard deviation of (v0 - extrapolated value): the point's own noise plus the
+    # extrapolation's (leverage at u = 0 of a quadratic fitted on u in (0, 1]).
+    x = np.vander(u, 3)
+    x0 = np.array([0.0, 0.0, 1.0])
+    try:
+        lev = float(x0 @ np.linalg.solve(x.T @ x, x0))
+    except np.linalg.LinAlgError:
+        return False
+    sigma = voltage_noise_sigma(v_v)
+    sample = typical_slope * float(np.median(np.diff(tt)))
+    return excess > max(STEP_NOISE_SIGMAS * sigma * np.sqrt(1.0 + lev),
+                        STEP_MIN_SAMPLE_FRACTION * sample)
 
 
 def _is_jump(slope, k, jump_factor):
