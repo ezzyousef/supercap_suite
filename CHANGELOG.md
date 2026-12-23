@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (validation/reference-data)
+## 2.4.0 (2026-12-23)
 
 Checked against downloaded reference data (CHI, Parstat, Powersuite and BioLogic files, published GCD/CV/Trasatti datasets) and a known-answer test suite of about 840 seeded cases. See `tests/test_online_reference_data.py` and `tests/test_known_truth_sweep.py`.
 
