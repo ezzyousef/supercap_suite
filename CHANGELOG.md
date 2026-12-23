@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.5.0 (2026-12-23)
 
 ### Added
 - **Impedance files from other instruments** can now be opened in the EIS and DRT tabs:
